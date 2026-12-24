@@ -2,3 +2,6 @@ client_dump/
 __pycache__/
 protos/
 c8750f0d.0
+server/cdn_cache/
+server/bermuda.db
+ItemData_2022_OB37.json

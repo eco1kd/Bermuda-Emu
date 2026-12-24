@@ -1,7 +1,10 @@
 use axum::{
     body::Body,
-    extract::{Query, State},
-    http::{header::CONTENT_TYPE, HeaderMap, Request, StatusCode},
+    extract::{Path as AxumPath, Query, State},
+    http::{
+        header::{CONTENT_LENGTH, CONTENT_TYPE},
+        HeaderMap, Request, StatusCode,
+    },
     response::IntoResponse,
     routing::{get, post},
     Json, Router,
@@ -11,12 +14,14 @@ use prost::Message;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::{Component, PathBuf};
+use std::sync::LazyLock;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::db::{self, Db};
 
-const MAIN_KEY: [u8; 16] = *b"Yg&tc%DEuh6%Zc^8";
-const MAIN_IV: [u8; 16] = *b"6oyZDr22E3ychjM%";
+pub(crate) const MAIN_KEY: [u8; 16] = *b"Yg&tc%DEuh6%Zc^8";
+pub(crate) const MAIN_IV: [u8; 16] = *b"6oyZDr22E3ychjM%";
 const DEFAULT_LOBBY_ADDR: &str = "192.168.240.1:9000";
 
 pub fn router(db: Db) -> Router {
@@ -25,6 +30,8 @@ pub fn router(db: Db) -> Router {
         .route("/auth", get(login))
         .route("/config", get(config))
         .route("/live/ver.php", get(live_ver))
+        .route("/live/ABHotUpdates/*path", get(serve_cdn_hotupdate))
+        .route("/android/*path", get(serve_cdn_android))
         .route("/oauth/guest/register", post(oauth_guest_register))
         .route("/oauth/guest/token/grant", post(oauth_guest_token_grant))
         .route("/oauth/token/inspect", get(oauth_token_inspect))
@@ -46,8 +53,30 @@ pub fn router(db: Db) -> Router {
         .route("/logingetdesc/", post(login_get_desc))
         .route("/LoginGetProfile", post(login_get_profile))
         .route("/LoginGetProfile/", post(login_get_profile))
+        .route("/GetProfiles", post(get_profiles))
+        .route("/GetProfiles/", post(get_profiles))
         .route("/SelectProfile", post(select_profile))
         .route("/SelectProfile/", post(select_profile))
+        .route("/GetBackpack", post(get_backpack))
+        .route("/GetBackpack/", post(get_backpack))
+        .route("/UnlockProfile", post(unlock_profile))
+        .route("/UnlockProfile/", post(unlock_profile))
+        .route("/ChooseBanner", post(choose_banner))
+        .route("/ChooseBanner/", post(choose_banner))
+        .route("/ChooseHeadPic", post(choose_head_pic))
+        .route("/ChooseHeadPic/", post(choose_head_pic))
+        .route("/ChooseShow", post(choose_show))
+        .route("/ChooseShow/", post(choose_show))
+        .route("/ChooseGameBagShow", post(choose_game_bag_show))
+        .route("/ChooseGameBagShow/", post(choose_game_bag_show))
+        .route("/ChooseSlots", post(choose_slots))
+        .route("/ChooseSlots/", post(choose_slots))
+        .route("/ChooseEmote", post(choose_emote))
+        .route("/ChooseEmote/", post(choose_emote))
+        .route("/ChangeClothes", post(change_clothes))
+        .route("/ChangeClothes/", post(change_clothes))
+        .route("/ModifyNickname", post(modify_nickname))
+        .route("/ModifyNickname/", post(modify_nickname))
         .route("/GetPlayerPersonalShow", post(get_player_personal_show))
         .route("/GetPlayerPersonalShow/", post(get_player_personal_show))
         .route("/LoginGetSplash", post(login_get_splash))
@@ -357,22 +386,22 @@ async fn live_ver(headers: HeaderMap, Query(p): Query<VerParams>) -> impl IntoRe
         is_review_server: false,
         latest_release_version: "OB37",
         remote_version: ver,
-        remote_option_version: ver,
+        remote_option_version: "optionallocres:0|optionalclothres:282|optionalfullscreencgres:19|optionalludores:19|optionalmap1res:194|optionalmap2res:36|optionalmap4res:19|optionalmapres:17|optionalpetres:17|optionalrushb:38|optionalrushingpetsres:61|optionalvoiceres:147|optionalwerewolves:48",
         server_url: "https://loginbp.ggblueshark.com/",
         url: "https://loginbp.ggblueshark.com/",
         ggp_url: "https://100067.connect.garena.com/",
-        cdn_url: "https://client.freefiremobile.com/",
-        backup_cdn_url: "https://client.freefiremobile.com/",
+        cdn_url: "https://client.freefiremobile.com/live/ABHotUpdates/",
+        backup_cdn_url: "https://client.freefiremobile.com/live/ABHotUpdates/",
         abhotupdate_cdn_url: "https://client.freefiremobile.com/live/ABHotUpdates/",
         abhotupdate_check: "",
-        img_cdn_url: "https://client.freefiremobile.com/",
+        img_cdn_url: "https://client.freefiremobile.com/live/ABHotUpdates/",
         login_download_optionalpack: "",
         need_track_hotupdate: false,
         should_check_ab_load: false,
         force_refresh_restype: "",
         use_login_optional_download: false,
-        use_background_download: false,
-        use_background_download_lobby: false,
+        use_background_download: true,
+        use_background_download_lobby: true,
         min_hint_size: 1,
         patch_url: "https://client.freefiremobile.com/patch/",
         patch_version: ver,
@@ -403,6 +432,137 @@ async fn live_ver(headers: HeaderMap, Query(p): Query<VerParams>) -> impl IntoRe
         [(CONTENT_TYPE, "application/json; charset=utf-8")],
         serde_json::to_string(&cfg).unwrap_or_else(|_| "{}".to_string()),
     )
+}
+
+static CDN_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .user_agent("BermudaEmu-CDNProxy/1.0")
+        .build()
+        .expect("reqwest client")
+});
+
+fn cdn_cache_root() -> PathBuf {
+    let local = PathBuf::from("cdn_cache");
+    if local.is_dir() {
+        return local;
+    }
+    PathBuf::from("server/cdn_cache")
+}
+
+fn cdn_content_type(rel: &str) -> &'static str {
+    if rel.ends_with("versioninfo") || rel.ends_with("fileinfo") || rel.ends_with(".txt") {
+        "text/plain; charset=utf-8"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+async fn serve_cdn_file(rel: &str) -> axum::response::Response {
+    let clean_rel = rel.trim_start_matches('/');
+    let rel_path = PathBuf::from(clean_rel);
+    if rel_path.components().any(|c| {
+        matches!(
+            c,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        )
+    }) {
+        tracing::warn!("[CDN] rejected unsafe path: {}", rel);
+        return (
+            StatusCode::BAD_REQUEST,
+            [(CONTENT_TYPE, "text/plain; charset=utf-8")],
+            b"bad path".to_vec(),
+        )
+            .into_response();
+    }
+
+    let full_path = cdn_cache_root().join(&rel_path);
+    let ct = cdn_content_type(clean_rel);
+    if let Ok(data) = tokio::fs::read(&full_path).await {
+        let len = data.len();
+        tracing::info!("[CDN] 200 HIT /{} ({} bytes)", clean_rel, len);
+        return (
+            StatusCode::OK,
+            [
+                (CONTENT_TYPE, ct.to_string()),
+                (CONTENT_LENGTH, len.to_string()),
+            ],
+            data,
+        )
+            .into_response();
+    }
+
+    // Transparently proxy + cache all optional resource bundles (cloth, pets, maps, voice, etc.)
+    // from laiffserver.com (never proxy system codepatch/config bundles).
+    if clean_rel.starts_with("android/optional/") {
+        let upstream = format!(
+            "https://laiffserver.com/live/guild-update/v2/laiff926/{}",
+            clean_rel
+        );
+        tracing::info!("[CDN] MISS /{} -> fetching {}", clean_rel, upstream);
+        match CDN_HTTP_CLIENT.get(&upstream).send().await {
+            Ok(resp) if resp.status().is_success() => match resp.bytes().await {
+                Ok(bytes) => {
+                    let len = bytes.len();
+                    if let Some(parent) = full_path.parent() {
+                        let _ = tokio::fs::create_dir_all(parent).await;
+                    }
+                    let nonce = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0);
+                    let tmp_path = full_path.with_extension(format!("part.{}", nonce));
+                    if tokio::fs::write(&tmp_path, &bytes).await.is_ok() {
+                        if let Err(e) = tokio::fs::rename(&tmp_path, &full_path).await {
+                            tracing::warn!("[CDN] cache rename error for {}: {}", clean_rel, e);
+                            let _ = tokio::fs::remove_file(&tmp_path).await;
+                        }
+                    }
+                    tracing::info!("[CDN] 200 PROXIED+CACHED /{} ({} bytes)", clean_rel, len);
+                    return (
+                        StatusCode::OK,
+                        [
+                            (CONTENT_TYPE, ct.to_string()),
+                            (CONTENT_LENGTH, len.to_string()),
+                        ],
+                        bytes,
+                    )
+                        .into_response();
+                }
+                Err(e) => {
+                    tracing::warn!("[CDN] upstream body read failed for {}: {}", clean_rel, e);
+                }
+            },
+            Ok(resp) => {
+                tracing::warn!(
+                    "[CDN] upstream {} returned status {} for /{}",
+                    upstream,
+                    resp.status(),
+                    clean_rel
+                );
+            }
+            Err(e) => {
+                tracing::warn!("[CDN] upstream fetch failed for /{}: {}", clean_rel, e);
+            }
+        }
+    }
+
+    tracing::info!("[CDN] 404 GET /{} (not in cdn_cache)", clean_rel);
+    (
+        StatusCode::NOT_FOUND,
+        [(CONTENT_TYPE, "text/plain; charset=utf-8")],
+        b"Not Found".to_vec(),
+    )
+        .into_response()
+}
+
+async fn serve_cdn_hotupdate(AxumPath(path): AxumPath<String>) -> impl IntoResponse {
+    serve_cdn_file(&path).await
+}
+
+async fn serve_cdn_android(AxumPath(path): AxumPath<String>) -> impl IntoResponse {
+    let rel = format!("android/{}", path.trim_start_matches('/'));
+    serve_cdn_file(&rel).await
 }
 
 fn parse_form_urlencoded(body: &[u8]) -> HashMap<String, String> {
@@ -706,19 +866,39 @@ async fn get_login_data(State(db): State<Db>, req: Request<Body>) -> impl IntoRe
         }
     };
 
+    let player = db::get_or_create_player(&db, account_uid)
+        .await
+        .unwrap_or_else(|_| db::PlayerProfile {
+            uid: account_uid,
+            nickname: account_name.clone(),
+            level: 30,
+            exp: 15000,
+            coins: 999999,
+            diamonds: 99999,
+            avatar_id: 102000007,
+            skin_color: 0,
+            clothes: vec![],
+            banner_id: 901000001,
+            head_pic: 902000001,
+        slots: vec![],
+        shows: vec![],
+        game_bag_show: 0,
+        emotes: vec![],
+        });
+
     let lobby = lobby_addr();
     let now = now_unix_secs();
     let resp = GetLoginDataRes {
         account_id: account_uid,
         account_type: 1,
         region: region.clone(),
-        nickname: account_name,
+        nickname: player.nickname.clone(),
         create_at: now.saturating_sub(86_400),
-        level: 10,
-        exp: 1000,
+        level: player.level,
+        exp: player.exp,
         chat_server: 1,
-        coins: 10000,
-        gems: 500,
+        coins: player.coins,
+        gems: player.diamonds,
         notification_channel: lobby.clone(),
         clan_id: 0,
         server_time: now,
@@ -920,6 +1100,8 @@ pub struct AvatarProfileMsg {
     pub unlocked_level: u32,
     #[prost(uint32, tag = "3")]
     pub skin_color: u32,
+    #[prost(uint32, repeated, tag = "4")]
+    pub clothes: Vec<u32>,
     #[prost(bool, tag = "6")]
     pub is_selected: bool,
 }
@@ -949,9 +1131,111 @@ pub struct LoginProfileResMsg {
 }
 
 #[derive(Clone, PartialEq, Message)]
+pub struct CsSelectProfileReq {
+    #[prost(uint32, tag = "1")]
+    pub avatar_id: u32,
+    #[prost(uint64, tag = "2")]
+    pub group_id: u64,
+}
+
+#[derive(Clone, PartialEq, Message)]
 pub struct CsSelectProfileRes {
     #[prost(message, optional, tag = "1")]
     pub profile: Option<AvatarProfileMsg>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AccountWalletMsg {
+    #[prost(uint32, tag = "1")]
+    pub coins: u32,
+    #[prost(int32, tag = "2")]
+    pub gems: i32,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ChoosedEmoteMsg {
+    #[prost(uint32, tag = "1")]
+    pub slot_id: u32,
+    #[prost(uint32, tag = "2")]
+    pub emote_id: u32,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ChoosedEmotesMsg {
+    #[prost(message, repeated, tag = "1")]
+    pub emotes: Vec<ChoosedEmoteMsg>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct SelectedItemsMsg {
+    #[prost(uint32, tag = "1")]
+    pub avatar_id: u32,
+    #[prost(uint32, tag = "2")]
+    pub skin_color: u32,
+    #[prost(uint32, repeated, tag = "3")]
+    pub clothes: Vec<u32>,
+    #[prost(uint32, tag = "5")]
+    pub banner_id: u32,
+    #[prost(uint32, tag = "6")]
+    pub head_pic: u32,
+    #[prost(uint32, repeated, tag = "7")]
+    pub slots: Vec<u32>,
+    #[prost(message, optional, tag = "8")]
+    pub emotes: Option<ChoosedEmotesMsg>,
+    #[prost(uint32, repeated, tag = "9")]
+    pub shows: Vec<u32>,
+    #[prost(uint32, tag = "13")]
+    pub game_bag_show: u32,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ItemMsg {
+    #[prost(uint32, tag = "1")]
+    pub id: u32,
+    #[prost(uint32, tag = "2")]
+    pub cnt: u32,
+    #[prost(uint32, tag = "3")]
+    pub expire_time: u32,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct CsGetBackpackRes {
+    #[prost(message, optional, tag = "1")]
+    pub wallet: Option<AccountWalletMsg>,
+    #[prost(message, optional, tag = "2")]
+    pub selected_items: Option<SelectedItemsMsg>,
+    #[prost(message, repeated, tag = "3")]
+    pub items: Vec<ItemMsg>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct CsChangeClothesReq {
+    #[prost(uint32, tag = "1")]
+    pub avatar_id: u32,
+    #[prost(uint32, repeated, tag = "2")]
+    pub clothes: Vec<u32>,
+    #[prost(uint32, tag = "3")]
+    pub skin_color: u32,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct CsChangeClothesRes {
+    #[prost(message, optional, tag = "1")]
+    pub profile: Option<AvatarProfileMsg>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct CsModifyNicknameReq {
+    #[prost(string, tag = "1")]
+    pub nickname: String,
+    #[prost(bool, tag = "2")]
+    pub use_card: bool,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct CsModifyNicknameRes {
+    #[prost(string, tag = "1")]
+    pub nickname: String,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -968,6 +1252,10 @@ pub struct AccountInfoBasicMsg {
     pub level: u32,
     #[prost(uint32, tag = "7")]
     pub exp: u32,
+    #[prost(uint32, tag = "11")]
+    pub banner_id: u32,
+    #[prost(uint32, tag = "12")]
+    pub head_pic: u32,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -988,30 +1276,136 @@ pub struct PlayerPersonalShowRes {
     pub credit_score_info: Option<EmptyMsg>,
 }
 
-fn default_avatar_profile() -> AvatarProfileMsg {
+fn base64url_decode(input: &str) -> Option<Vec<u8>> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'-' | b'+' => Some(62),
+            b'_' | b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes: Vec<u8> = input
+        .bytes()
+        .filter(|&b| b != b'=')
+        .map(val)
+        .collect::<Option<Vec<u8>>>()?;
+    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
+    for chunk in bytes.chunks(4) {
+        if chunk.len() < 2 {
+            break;
+        }
+        out.push((chunk[0] << 2) | (chunk[1] >> 4));
+        if chunk.len() >= 3 {
+            out.push((chunk[1] << 4) | (chunk[2] >> 2));
+        }
+        if chunk.len() == 4 {
+            out.push((chunk[2] << 6) | chunk[3]);
+        }
+    }
+    Some(out)
+}
+
+fn extract_uid_from_headers(headers: &HeaderMap) -> u64 {
+    let auth = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let token = auth.strip_prefix("Bearer").unwrap_or(auth).trim();
+    if let Some(payload_b64) = token.split('.').nth(1) {
+        if let Some(raw) = base64url_decode(payload_b64) {
+            if let Ok(v) = serde_json::from_slice::<Value>(&raw) {
+                if let Some(id) = v.get("account_id").and_then(|x| x.as_u64()) {
+                    if id > 0 {
+                        return id;
+                    }
+                }
+            }
+        }
+    }
+    100000001
+}
+
+/// Every unlocked avatar keeps its own outfit (skin color + clothes).
+async fn build_profile_list(db: &Db, player: &db::PlayerProfile) -> Vec<AvatarProfileMsg> {
+    let mut ids = db::get_unlocked_avatars(db, player.uid)
+        .await
+        .unwrap_or_else(|_| db::default_unlocked_avatars());
+    if !ids.contains(&player.avatar_id) {
+        ids.push(player.avatar_id);
+    }
+    let outfits = db::get_avatar_clothes_map(db, player.uid)
+        .await
+        .unwrap_or_default();
+    ids.into_iter()
+        .map(|id| {
+            let selected = id == player.avatar_id;
+            let (clothes, skin_color) = if selected {
+                (player.clothes.clone(), player.skin_color)
+            } else {
+                outfits.get(&id).cloned().unwrap_or_default()
+            };
+            AvatarProfileMsg {
+                avatar_id: id,
+                unlocked_level: 6,
+                skin_color,
+                clothes,
+                is_selected: selected,
+            }
+        })
+        .collect()
+}
+
+fn selected_avatar_profile(player: &db::PlayerProfile) -> AvatarProfileMsg {
     AvatarProfileMsg {
-        avatar_id: 102000007,
-        unlocked_level: 1,
-        skin_color: 0,
+        avatar_id: player.avatar_id,
+        unlocked_level: 6,
+        skin_color: player.skin_color,
+        clothes: player.clothes.clone(),
         is_selected: true,
     }
 }
 
-async fn login_get_profile(req: Request<Body>) -> impl IntoResponse {
+async fn login_get_profile(State(db): State<Db>, req: Request<Body>) -> impl IntoResponse {
+    let uid = extract_uid_from_headers(req.headers());
     log_request("LoginGetProfile", req).await;
+    let player = db::get_or_create_player(&db, uid).await.unwrap_or_else(|_| db::PlayerProfile {
+        uid,
+        nickname: "BermudaPlayer".to_string(),
+        level: 30,
+        exp: 15000,
+        coins: 999999,
+        diamonds: 99999,
+        avatar_id: 102000007,
+        skin_color: 0,
+        clothes: vec![],
+        banner_id: 901000001,
+        head_pic: 902000001,
+        slots: vec![],
+        shows: vec![],
+        game_bag_show: 0,
+        emotes: vec![],
+    });
 
     let resp = LoginProfileResMsg {
         profile_res: Some(CsGetProfileListRes {
-            profiles: vec![default_avatar_profile()],
+            profiles: build_profile_list(&db, &player).await,
         }),
         skill_res: Some(CsGetSkillListRes {
-            account_id: 100000001,
+            account_id: player.uid,
             skills: vec![],
         }),
         pet_info: Some(EmptyMsg {}),
     };
     let encoded = resp.encode_to_vec();
-    tracing::info!("  -> LoginGetProfile OK ({} bytes)", encoded.len());
+    tracing::info!(
+        "  -> LoginGetProfile OK ({} bytes, avatar={}, count={})",
+        encoded.len(),
+        player.avatar_id,
+        resp.profile_res.as_ref().map(|p| p.profiles.len()).unwrap_or(0)
+    );
 
     (
         StatusCode::OK,
@@ -1020,14 +1414,78 @@ async fn login_get_profile(req: Request<Body>) -> impl IntoResponse {
     )
 }
 
-async fn select_profile(req: Request<Body>) -> impl IntoResponse {
-    log_request("SelectProfile", req).await;
+async fn get_profiles(State(db): State<Db>, req: Request<Body>) -> impl IntoResponse {
+    let uid = extract_uid_from_headers(req.headers());
+    log_request("GetProfiles", req).await;
+    let player = db::get_or_create_player(&db, uid).await.unwrap_or_else(|_| db::PlayerProfile {
+        uid,
+        nickname: "BermudaPlayer".to_string(),
+        level: 30,
+        exp: 15000,
+        coins: 999999,
+        diamonds: 99999,
+        avatar_id: 102000007,
+        skin_color: 0,
+        clothes: vec![],
+        banner_id: 901000001,
+        head_pic: 902000001,
+        slots: vec![],
+        shows: vec![],
+        game_bag_show: 0,
+        emotes: vec![],
+    });
+
+    let profiles = build_profile_list(&db, &player).await;
+    let count = profiles.len();
+    let resp = CsGetProfileListRes { profiles };
+    let encoded = resp.encode_to_vec();
+    tracing::info!("  -> GetProfiles OK ({} bytes, count={})", encoded.len(), count);
+
+    (
+        StatusCode::OK,
+        [(CONTENT_TYPE, "application/octet-stream")],
+        encoded,
+    )
+}
+
+async fn select_profile(State(db): State<Db>, req: Request<Body>) -> impl IntoResponse {
+    let uid = extract_uid_from_headers(req.headers());
+    let body = log_request("SelectProfile", req).await;
+
+    let req_avatar = match decode_encrypted_or_raw::<CsSelectProfileReq>(&body) {
+        Ok((m, _)) => m.avatar_id,
+        Err(_) => 0,
+    };
+
+    let player = db::update_player_avatar(&db, uid, req_avatar)
+        .await
+        .unwrap_or_else(|_| db::PlayerProfile {
+            uid,
+            nickname: "BermudaPlayer".to_string(),
+            level: 30,
+            exp: 15000,
+            coins: 999999,
+            diamonds: 99999,
+            avatar_id: if req_avatar != 0 { req_avatar } else { 102000007 },
+            skin_color: 0,
+            clothes: vec![],
+            banner_id: 901000001,
+            head_pic: 902000001,
+        slots: vec![],
+        shows: vec![],
+        game_bag_show: 0,
+        emotes: vec![],
+        });
 
     let resp = CsSelectProfileRes {
-        profile: Some(default_avatar_profile()),
+        profile: Some(selected_avatar_profile(&player)),
     };
     let encoded = resp.encode_to_vec();
-    tracing::info!("  -> SelectProfile OK ({} bytes)", encoded.len());
+    tracing::info!(
+        "  -> SelectProfile OK ({} bytes, avatar={})",
+        encoded.len(),
+        player.avatar_id
+    );
 
     (
         StatusCode::OK,
@@ -1036,19 +1494,452 @@ async fn select_profile(req: Request<Body>) -> impl IntoResponse {
     )
 }
 
-async fn get_player_personal_show(req: Request<Body>) -> impl IntoResponse {
+async fn get_backpack(State(db): State<Db>, req: Request<Body>) -> impl IntoResponse {
+    let uid = extract_uid_from_headers(req.headers());
+    log_request("GetBackpack", req).await;
+    let player = db::get_or_create_player(&db, uid).await.unwrap_or_else(|_| db::PlayerProfile {
+        uid,
+        nickname: "BermudaPlayer".to_string(),
+        level: 30,
+        exp: 15000,
+        coins: 999999,
+        diamonds: 99999,
+        avatar_id: 102000007,
+        skin_color: 0,
+        clothes: vec![],
+        banner_id: 901000001,
+        head_pic: 902000001,
+        slots: vec![],
+        shows: vec![],
+        game_bag_show: 0,
+        emotes: vec![],
+    });
+
+    // Whole OB37 catalog (ItemData_2022_OB37.json), 1 pcs each, permanent.
+    let items: Vec<ItemMsg> = crate::items::all_item_ids()
+        .iter()
+        .map(|&id| ItemMsg {
+            id,
+            cnt: 1,
+            expire_time: 0,
+        })
+        .collect();
+    let item_count = items.len();
+
+    let resp = CsGetBackpackRes {
+        wallet: Some(AccountWalletMsg {
+            coins: player.coins,
+            gems: player.diamonds,
+        }),
+        selected_items: Some(build_selected_items_msg(&player)),
+        items,
+    };
+    let encoded = resp.encode_to_vec();
+    tracing::info!(
+        "  -> GetBackpack OK ({} bytes, items={}, coins={}, gems={})",
+        encoded.len(),
+        item_count,
+        player.coins,
+        player.diamonds
+    );
+
+    (
+        StatusCode::OK,
+        [(CONTENT_TYPE, "application/octet-stream")],
+        encoded,
+    )
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct CsUnlockProfileReq {
+    #[prost(uint32, tag = "1")]
+    pub avatar_id: u32,
+    #[prost(uint32, tag = "2")]
+    pub unlock_level: u32,
+    #[prost(bool, tag = "3")]
+    pub use_general_debris: bool,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct CsUnlockProfileRes {
+    #[prost(message, repeated, tag = "1")]
+    pub affected_profiles: Vec<AvatarProfileMsg>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct CsChooseBannerReq {
+    #[prost(uint32, tag = "1")]
+    pub banner_id: u32,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct CsChooseHeadPicReq {
+    #[prost(uint32, tag = "1")]
+    pub head_pic: u32,
+}
+
+/// The client owns every catalog avatar (backpack) but only has profiles for a few,
+/// so it calls UnlockProfile once per missing avatar. Unlock it and remember it.
+async fn unlock_profile(State(db): State<Db>, req: Request<Body>) -> impl IntoResponse {
+    let uid = extract_uid_from_headers(req.headers());
+    let body = log_request("UnlockProfile", req).await;
+
+    let avatar_id = match decode_encrypted_or_raw::<CsUnlockProfileReq>(&body) {
+        Ok((m, _)) => m.avatar_id,
+        Err(e) => {
+            tracing::warn!("UnlockProfile decode failed: {}", e);
+            0
+        }
+    };
+
+    let mut affected = Vec::new();
+    if avatar_id != 0 && crate::items::is_valid_item(avatar_id) {
+        let _ = db::unlock_avatar(&db, uid, avatar_id).await;
+        let outfits = db::get_avatar_clothes_map(&db, uid).await.unwrap_or_default();
+        let (clothes, skin_color) = outfits.get(&avatar_id).cloned().unwrap_or_default();
+        affected.push(AvatarProfileMsg {
+            avatar_id,
+            unlocked_level: 6,
+            skin_color,
+            clothes,
+            is_selected: false,
+        });
+    }
+    let encoded = CsUnlockProfileRes {
+        affected_profiles: affected,
+    }
+    .encode_to_vec();
+    tracing::info!("  -> UnlockProfile OK (avatar_id={}, {} bytes)", avatar_id, encoded.len());
+
+    (
+        StatusCode::OK,
+        [(CONTENT_TYPE, "application/octet-stream")],
+        encoded,
+    )
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct CsChooseShowReq {
+    #[prost(uint32, repeated, tag = "1")]
+    pub shows: Vec<u32>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct CsChooseGameBagShowReq {
+    #[prost(uint32, tag = "1")]
+    pub game_bag_id: u32,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct CsChooseSlotsReq {
+    #[prost(uint32, repeated, tag = "1")]
+    pub slots: Vec<u32>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct CsChooseEmoteReq {
+    #[prost(uint32, tag = "1")]
+    pub slot_id: u32,
+    #[prost(uint32, tag = "2")]
+    pub emote_id: u32,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct CsGetSelectedItemsRes {
+    #[prost(message, optional, tag = "1")]
+    pub items: Option<SelectedItemsMsg>,
+}
+
+fn build_selected_items_msg(player: &db::PlayerProfile) -> SelectedItemsMsg {
+    let emotes = player
+        .emotes
+        .iter()
+        .map(|&(slot_id, emote_id)| ChoosedEmoteMsg { slot_id, emote_id })
+        .collect();
+    SelectedItemsMsg {
+        avatar_id: player.avatar_id,
+        skin_color: player.skin_color,
+        clothes: player.clothes.clone(),
+        banner_id: player.banner_id,
+        head_pic: player.head_pic,
+        slots: player.slots.clone(),
+        emotes: Some(ChoosedEmotesMsg { emotes }),
+        shows: player.shows.clone(),
+        game_bag_show: player.game_bag_show,
+    }
+}
+
+fn build_selected_items_res(player: &db::PlayerProfile) -> Vec<u8> {
+    CsGetSelectedItemsRes {
+        items: Some(build_selected_items_msg(player)),
+    }
+    .encode_to_vec()
+}
+
+async fn choose_banner(State(db): State<Db>, req: Request<Body>) -> impl IntoResponse {
+    let uid = extract_uid_from_headers(req.headers());
+    let body = log_request("ChooseBanner", req).await;
+    if let Ok((m, _)) = decode_encrypted_or_raw::<CsChooseBannerReq>(&body) {
+        if m.banner_id != 0 && crate::items::is_valid_item(m.banner_id) {
+            let _ = db::update_player_banner(&db, uid, m.banner_id).await;
+            tracing::info!("  -> ChooseBanner saved banner_id={}", m.banner_id);
+        }
+    }
+    let encoded = match db::get_or_create_player(&db, uid).await {
+        Ok(p) => build_selected_items_res(&p),
+        Err(_) => Vec::new(),
+    };
+    (
+        StatusCode::OK,
+        [(CONTENT_TYPE, "application/octet-stream")],
+        encoded,
+    )
+}
+
+async fn choose_head_pic(State(db): State<Db>, req: Request<Body>) -> impl IntoResponse {
+    let uid = extract_uid_from_headers(req.headers());
+    let body = log_request("ChooseHeadPic", req).await;
+    if let Ok((m, _)) = decode_encrypted_or_raw::<CsChooseHeadPicReq>(&body) {
+        if m.head_pic != 0 && crate::items::is_valid_item(m.head_pic) {
+            let _ = db::update_player_head_pic(&db, uid, m.head_pic).await;
+            tracing::info!("  -> ChooseHeadPic saved head_pic={}", m.head_pic);
+        }
+    }
+    let encoded = match db::get_or_create_player(&db, uid).await {
+        Ok(p) => build_selected_items_res(&p),
+        Err(_) => Vec::new(),
+    };
+    (
+        StatusCode::OK,
+        [(CONTENT_TYPE, "application/octet-stream")],
+        encoded,
+    )
+}
+
+async fn choose_show(State(db): State<Db>, req: Request<Body>) -> impl IntoResponse {
+    let uid = extract_uid_from_headers(req.headers());
+    let body = log_request("ChooseShow", req).await;
+    if let Ok((m, _)) = decode_encrypted_or_raw::<CsChooseShowReq>(&body) {
+        let valid: Vec<u32> = m
+            .shows
+            .into_iter()
+            .filter(|&id| id == 0 || crate::items::is_valid_item(id))
+            .collect();
+        let _ = db::update_player_shows(&db, uid, &valid).await;
+        tracing::info!("  -> ChooseShow saved shows={:?}", valid);
+    }
+    let encoded = match db::get_or_create_player(&db, uid).await {
+        Ok(p) => build_selected_items_res(&p),
+        Err(_) => Vec::new(),
+    };
+    (
+        StatusCode::OK,
+        [(CONTENT_TYPE, "application/octet-stream")],
+        encoded,
+    )
+}
+
+async fn choose_game_bag_show(State(db): State<Db>, req: Request<Body>) -> impl IntoResponse {
+    let uid = extract_uid_from_headers(req.headers());
+    let body = log_request("ChooseGameBagShow", req).await;
+    if let Ok((m, _)) = decode_encrypted_or_raw::<CsChooseGameBagShowReq>(&body) {
+        if m.game_bag_id == 0 || crate::items::is_valid_item(m.game_bag_id) {
+            let _ = db::update_player_game_bag_show(&db, uid, m.game_bag_id).await;
+            tracing::info!("  -> ChooseGameBagShow saved game_bag_show={}", m.game_bag_id);
+        }
+    }
+    let encoded = match db::get_or_create_player(&db, uid).await {
+        Ok(p) => build_selected_items_res(&p),
+        Err(_) => Vec::new(),
+    };
+    (
+        StatusCode::OK,
+        [(CONTENT_TYPE, "application/octet-stream")],
+        encoded,
+    )
+}
+
+async fn choose_slots(State(db): State<Db>, req: Request<Body>) -> impl IntoResponse {
+    let uid = extract_uid_from_headers(req.headers());
+    let body = log_request("ChooseSlots", req).await;
+    if let Ok((m, _)) = decode_encrypted_or_raw::<CsChooseSlotsReq>(&body) {
+        let valid: Vec<u32> = m
+            .slots
+            .into_iter()
+            .map(|id| {
+                if id == 0 || crate::items::is_valid_item(id) {
+                    id
+                } else {
+                    0
+                }
+            })
+            .collect();
+        let _ = db::update_player_slots(&db, uid, &valid).await;
+        let non_zero: Vec<u32> = valid.iter().copied().filter(|&x| x != 0).collect();
+        tracing::info!(
+            "  -> ChooseSlots saved {} slots (active={:?})",
+            valid.len(),
+            non_zero
+        );
+    }
+    let encoded = match db::get_or_create_player(&db, uid).await {
+        Ok(p) => build_selected_items_res(&p),
+        Err(_) => Vec::new(),
+    };
+    (
+        StatusCode::OK,
+        [(CONTENT_TYPE, "application/octet-stream")],
+        encoded,
+    )
+}
+
+async fn choose_emote(State(db): State<Db>, req: Request<Body>) -> impl IntoResponse {
+    let uid = extract_uid_from_headers(req.headers());
+    let body = log_request("ChooseEmote", req).await;
+    if let Ok((m, _)) = decode_encrypted_or_raw::<CsChooseEmoteReq>(&body) {
+        if m.emote_id == 0 || crate::items::is_valid_item(m.emote_id) {
+            let _ = db::update_player_emote(&db, uid, m.slot_id, m.emote_id).await;
+            tracing::info!(
+                "  -> ChooseEmote saved slot_id={} emote_id={}",
+                m.slot_id,
+                m.emote_id
+            );
+        }
+    }
+    let encoded = match db::get_or_create_player(&db, uid).await {
+        Ok(p) => build_selected_items_res(&p),
+        Err(_) => Vec::new(),
+    };
+    (
+        StatusCode::OK,
+        [(CONTENT_TYPE, "application/octet-stream")],
+        encoded,
+    )
+}
+
+async fn change_clothes(State(db): State<Db>, req: Request<Body>) -> impl IntoResponse {
+    let uid = extract_uid_from_headers(req.headers());
+    let body = log_request("ChangeClothes", req).await;
+    if let Some(plain) = aes128_cbc_decrypt_pkcs7(&MAIN_KEY, &MAIN_IV, &body) {
+        tracing::info!("  ChangeClothes plaintext: {}", hex_preview(&plain, 48));
+    }
+
+    let (avatar_id, clothes, skin_color) = match decode_encrypted_or_raw::<CsChangeClothesReq>(&body) {
+        Ok((m, _)) => (m.avatar_id, m.clothes, m.skin_color),
+        Err(e) => {
+            tracing::warn!("ChangeClothes decode failed: {}", e);
+            (0, vec![], 0)
+        }
+    };
+
+    // Any item from the OB37 catalog may be equipped; unknown IDs are dropped.
+    let (clothes, rejected): (Vec<u32>, Vec<u32>) = clothes
+        .into_iter()
+        .partition(|&id| crate::items::is_valid_item(id));
+    if !rejected.is_empty() {
+        tracing::warn!("ChangeClothes: rejected unknown item ids {:?}", rejected);
+    }
+    let avatar_id = if avatar_id == 0 || crate::items::is_valid_item(avatar_id) {
+        avatar_id
+    } else {
+        tracing::warn!("ChangeClothes: unknown avatar_id {}", avatar_id);
+        0
+    };
+
+    let player = db::update_player_clothes(&db, uid, avatar_id, &clothes, skin_color)
+        .await
+        .unwrap_or_else(|_| db::PlayerProfile {
+            uid,
+            nickname: "BermudaPlayer".to_string(),
+            level: 30,
+            exp: 15000,
+            coins: 999999,
+            diamonds: 99999,
+            avatar_id: if avatar_id != 0 { avatar_id } else { 102000007 },
+            skin_color,
+            clothes: clothes.clone(),
+            banner_id: 901000001,
+            head_pic: 902000001,
+        slots: vec![],
+        shows: vec![],
+        game_bag_show: 0,
+        emotes: vec![],
+        });
+
+    let resp = CsChangeClothesRes {
+        profile: Some(selected_avatar_profile(&player)),
+    };
+    let encoded = resp.encode_to_vec();
+    tracing::info!(
+        "  -> ChangeClothes OK ({} bytes, avatar={}, clothes={:?})",
+        encoded.len(),
+        player.avatar_id,
+        player.clothes
+    );
+
+    (
+        StatusCode::OK,
+        [(CONTENT_TYPE, "application/octet-stream")],
+        encoded,
+    )
+}
+
+async fn modify_nickname(State(db): State<Db>, req: Request<Body>) -> impl IntoResponse {
+    let uid = extract_uid_from_headers(req.headers());
+    let body = log_request("ModifyNickname", req).await;
+
+    let new_name = match decode_encrypted_or_raw::<CsModifyNicknameReq>(&body) {
+        Ok((m, _)) if !m.nickname.trim().is_empty() => m.nickname.trim().to_string(),
+        _ => "BermudaPlayer".to_string(),
+    };
+    let _ = db::update_player_nickname(&db, uid, &new_name).await;
+
+    let resp = CsModifyNicknameRes {
+        nickname: new_name.clone(),
+    };
+    let encoded = resp.encode_to_vec();
+    tracing::info!("  -> ModifyNickname OK ({} bytes, nickname={:?})", encoded.len(), new_name);
+
+    (
+        StatusCode::OK,
+        [(CONTENT_TYPE, "application/octet-stream")],
+        encoded,
+    )
+}
+
+async fn get_player_personal_show(State(db): State<Db>, req: Request<Body>) -> impl IntoResponse {
+    let uid = extract_uid_from_headers(req.headers());
     log_request("GetPlayerPersonalShow", req).await;
+    let player = db::get_or_create_player(&db, uid).await.unwrap_or_else(|_| db::PlayerProfile {
+        uid,
+        nickname: "BermudaPlayer".to_string(),
+        level: 30,
+        exp: 15000,
+        coins: 999999,
+        diamonds: 99999,
+        avatar_id: 102000007,
+        skin_color: 0,
+        clothes: vec![],
+        banner_id: 901000001,
+        head_pic: 902000001,
+        slots: vec![],
+        shows: vec![],
+        game_bag_show: 0,
+        emotes: vec![],
+    });
 
     let resp = PlayerPersonalShowRes {
         basic_info: Some(AccountInfoBasicMsg {
-            account_id: 100000001,
+            account_id: player.uid,
             account_type: 1,
-            nickname: "BermudaPlayer".to_string(),
+            nickname: player.nickname.clone(),
             region: "RU".to_string(),
-            level: 10,
-            exp: 1000,
+            level: player.level,
+            exp: player.exp,
+            banner_id: player.banner_id,
+            head_pic: player.head_pic,
         }),
-        profile_info: Some(default_avatar_profile()),
+        profile_info: Some(selected_avatar_profile(&player)),
         clan_basic_info: Some(EmptyMsg {}),
         pet_info: Some(EmptyMsg {}),
         social_info: Some(EmptyMsg {}),
@@ -1056,7 +1947,12 @@ async fn get_player_personal_show(req: Request<Body>) -> impl IntoResponse {
         credit_score_info: Some(EmptyMsg {}),
     };
     let encoded = resp.encode_to_vec();
-    tracing::info!("  -> GetPlayerPersonalShow OK ({} bytes)", encoded.len());
+    tracing::info!(
+        "  -> GetPlayerPersonalShow OK ({} bytes, nickname={:?}, level={})",
+        encoded.len(),
+        player.nickname,
+        player.level
+    );
 
     (
         StatusCode::OK,
@@ -1093,9 +1989,28 @@ async fn get_attendance(req: Request<Body>) -> impl IntoResponse {
     )
 }
 
+fn hex_preview(data: &[u8], max: usize) -> String {
+    let mut s = data
+        .iter()
+        .take(max)
+        .map(|b| format!("{:02x}", b))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if data.len() > max {
+        s.push_str(" ...");
+    }
+    s
+}
+
 async fn fallback(req: Request<Body>) -> impl IntoResponse {
     let is_proto = req.headers().contains_key("x-ga");
-    log_request("fallback", req).await;
+    let body = log_request("fallback", req).await;
+    // Show the decrypted request body of unknown endpoints (skip the empty 1-block ones).
+    if let Some(plain) = aes128_cbc_decrypt_pkcs7(&MAIN_KEY, &MAIN_IV, &body) {
+        if plain.len() > 2 {
+            tracing::info!("  fallback plaintext: {}", hex_preview(&plain, 48));
+        }
+    }
     if is_proto {
         (
             StatusCode::OK,
@@ -1291,7 +2206,7 @@ fn aes128_decrypt_block(rk: &[[u8; 16]; 11], block: &[u8; 16]) -> [u8; 16] {
     s
 }
 
-fn aes128_cbc_decrypt_pkcs7(key: &[u8; 16], iv: &[u8; 16], data: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn aes128_cbc_decrypt_pkcs7(key: &[u8; 16], iv: &[u8; 16], data: &[u8]) -> Option<Vec<u8>> {
     if data.is_empty() || data.len() % 16 != 0 {
         return None;
     }
