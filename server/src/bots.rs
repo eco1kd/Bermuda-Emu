@@ -9,7 +9,28 @@ pub const BR_CASUAL_MATCH_MODE: u32 = 1;
 pub const TOTAL_MATCH_PLAYERS: usize = 50;
 pub const BOT_COUNT: usize = TOTAL_MATCH_PLAYERS - 1;
 pub const WAITING_ISLAND_SECS: u64 = 15;
-pub const PLANE_FLIGHT_SECS: f32 = 45.0;
+/// Real WaitingIsland floor height measured from live OB37 client (`(0..130, -67.5..-60.6, 0..-16)`).
+pub const WAITING_ISLAND_Y: f32 = -67.5;
+/// Matches OB37 `AirtransportParams..ctor` (`0x1d1a3f0`: `0x42200000` = `40.0f` seconds).
+pub const PLANE_FLIGHT_SECS: f32 = 40.0;
+
+/// Real Bermuda POI coordinates measured from live OB37 run (Hangar -> mid-map -> Clock Tower).
+const BERMUDA_POI_COORDS: &[(f32, f32, f32)] = &[
+    (85.0, -4.0, 48.0),      // Hangar
+    (380.0, 6.0, -25.0),     // Hangar East
+    (760.0, 15.0, -110.0),   // Katulistiwa / Bimasakti West
+    (1120.0, 22.0, -195.0),  // Bimasakti Strip
+    (1480.0, 30.0, -290.0),  // Pochinok / Factory Ridge
+    (1840.0, 38.0, -410.0),  // Peak Approach
+    (2160.0, 46.0, -525.0),  // Clock Tower West
+    (2320.0, 50.0, -580.0),  // Clock Tower
+];
+
+fn estimate_bermuda_ground_y(x: f32) -> f32 {
+    // Smooth terrain elevation from Hangar (x=85, y=-4) to Clock Tower (x=2343, y=50)
+    let t = ((x - 85.0) / (2343.0 - 85.0)).clamp(0.0, 1.0);
+    -4.0 + t * 54.0
+}
 
 pub type MatchRegistry = Arc<Mutex<HashMap<u64, MatchRoom>>>;
 
@@ -81,6 +102,7 @@ pub struct MatchRoom {
     pub match_mode: u32,
     pub phase: MatchPhase,
     pub created_at: Instant,
+    pub battle_started_at: Option<Instant>,
     pub island_duration_secs: u64,
     pub plane_route: PlaneRoute,
     pub participants: Vec<MatchParticipant>,
@@ -91,11 +113,37 @@ impl MatchRoom {
         self.participants.iter().filter(|p| p.is_bot).count()
     }
 
+    /// Reset the battle/plane clock to 0 (called when the Battle scene connects on the 2nd UDP socket).
+    pub fn reset_battle_timer(&mut self) {
+        self.battle_started_at = Some(Instant::now());
+    }
+
+    /// Elapsed milliseconds for `CMD_UDP_SYNC_SERVER_TIME (2000)`:
+    /// uses `battle_started_at` once in `InPlane`/`Battle` so the plane starts at `t = 0` (route start),
+    /// and `created_at` while on `WaitingIsland`.
+    pub fn battle_elapsed_ms(&self) -> u32 {
+        match self.phase {
+            MatchPhase::WaitingIsland => self.created_at.elapsed().as_millis() as u32,
+            MatchPhase::InPlane | MatchPhase::Battle => self
+                .battle_started_at
+                .map(|t| t.elapsed().as_millis() as u32)
+                .unwrap_or(0),
+        }
+    }
+
+    /// Elapsed seconds for `CMD_UDP_SYNC_SERVER_TIME (2000)`:
+    /// `AirTransporter.OnFixedUpdate` computes `t = elapsed_secs / 40.0` (`Duration = 40.0f`),
+    /// so sending seconds (`0..36`) flies the 2350m Bermuda corridor in 36s (`EndJump = 0.90`).
+    pub fn battle_elapsed_secs(&self) -> u32 {
+        self.battle_elapsed_ms() / 1000
+    }
+
     pub fn advance_phase_if_ready(&mut self) -> Option<MatchPhase> {
         let elapsed = self.created_at.elapsed().as_secs();
         match self.phase {
             MatchPhase::WaitingIsland if elapsed >= self.island_duration_secs => {
                 self.phase = MatchPhase::InPlane;
+                self.battle_started_at = Some(Instant::now());
                 // Board all living participants onto the plane at route start
                 let (sx, sy, sz) = (
                     self.plane_route.start_x,
@@ -116,7 +164,10 @@ impl MatchRoom {
                 Some(MatchPhase::InPlane)
             }
             MatchPhase::InPlane
-                if elapsed >= self.island_duration_secs + PLANE_FLIGHT_SECS as u64 =>
+                if self
+                    .battle_started_at
+                    .map(|t| t.elapsed().as_secs_f32() >= self.plane_route.duration_secs)
+                    .unwrap_or(false) =>
             {
                 self.phase = MatchPhase::Battle;
                 // Eject any bots still on board at end of flight
@@ -132,8 +183,10 @@ impl MatchRoom {
     }
 
     pub fn plane_position(&self) -> (f32, f32, f32, f32) {
-        let elapsed_in_plane =
-            (self.created_at.elapsed().as_secs_f32() - self.island_duration_secs as f32).max(0.0);
+        let elapsed_in_plane = self
+            .battle_started_at
+            .map(|t| t.elapsed().as_secs_f32())
+            .unwrap_or(0.0);
         let t = (elapsed_in_plane / self.plane_route.duration_secs.max(1.0)).clamp(0.0, 1.0);
         let x = self.plane_route.start_x + (self.plane_route.end_x - self.plane_route.start_x) * t;
         let z = self.plane_route.start_z + (self.plane_route.end_z - self.plane_route.start_z) * t;
@@ -151,14 +204,15 @@ impl MatchRoom {
             }
             match phase {
                 MatchPhase::WaitingIsland => {
-                    // Jog lively around WaitingIsland within [-22m..+22m]
+                    // Jog lively around WaitingIsland floor (y = -67.5) within 15..25m of (0, -67.5, 0)
+                    p.pos_y = WAITING_ISLAND_Y;
                     let dx = p.target_x - p.pos_x;
                     let dz = p.target_z - p.pos_z;
                     let dist = (dx * dx + dz * dz).sqrt();
                     if dist < 2.0 {
                         let angle = ((idx as f32) * 2.399 + self.created_at.elapsed().as_secs_f32() * 0.4)
                             % std::f32::consts::TAU;
-                        let r = 6.0 + ((idx * 7) % 16) as f32;
+                        let r = 15.0 + ((idx * 7) % 11) as f32; // 15..25m
                         p.target_x = angle.cos() * r;
                         p.target_z = angle.sin() * r;
                     } else {
@@ -181,15 +235,17 @@ impl MatchRoom {
                         p.pos_z = pz;
                         if plane_t >= p.drop_progress || phase == MatchPhase::Battle {
                             p.physx_state = PHYSX_SKYDIVING;
-                            // Spread landing target away from the flight line
-                            let side = if idx % 2 == 0 { 1.0 } else { -1.0 };
-                            let spread = 45.0 + ((idx * 13) % 180) as f32;
-                            p.target_x = (px + side * spread * ((idx as f32).cos())).clamp(-420.0, 420.0);
-                            p.target_z = (pz + side * spread * ((idx as f32).sin())).clamp(-420.0, 420.0);
+                            // Drop onto real Bermuda POIs (Hangar -> mid-map -> Clock Tower) with local spread
+                            let (poi_x, _, poi_z) = BERMUDA_POI_COORDS[idx % BERMUDA_POI_COORDS.len()];
+                            let spread = 25.0 + ((idx * 13) % 75) as f32;
+                            let ang = (idx as f32) * 1.618;
+                            p.target_x = (poi_x + ang.cos() * spread).clamp(60.0, 2380.0);
+                            p.target_z = (poi_z + ang.sin() * spread).clamp(-630.0, 80.0);
                         }
                     } else if p.physx_state == PHYSX_SKYDIVING || p.physx_state == PHYSX_PARACHUTING {
+                        let ground_y = estimate_bermuda_ground_y(p.pos_x);
                         let descent = if p.physx_state == PHYSX_SKYDIVING { 38.0 } else { 14.0 };
-                        let horiz_speed = if p.physx_state == PHYSX_SKYDIVING { 22.0 } else { 11.0 };
+                        let horiz_speed = if p.physx_state == PHYSX_SKYDIVING { 28.0 } else { 14.0 };
                         let dx = p.target_x - p.pos_x;
                         let dz = p.target_z - p.pos_z;
                         let dist = (dx * dx + dz * dz).sqrt().max(0.01);
@@ -198,28 +254,31 @@ impl MatchRoom {
                         p.vel_y = -descent;
                         p.pos_x += p.vel_x * dt;
                         p.pos_z += p.vel_z * dt;
-                        p.pos_y = (p.pos_y - descent * dt).max(12.0);
+                        p.pos_y = (p.pos_y - descent * dt).max(ground_y);
                         p.yaw_deg = p.vel_x.atan2(p.vel_z).to_degrees();
 
-                        if p.pos_y <= 85.0 && p.physx_state == PHYSX_SKYDIVING {
+                        if p.pos_y <= ground_y + 75.0 && p.physx_state == PHYSX_SKYDIVING {
                             p.physx_state = PHYSX_PARACHUTING;
                         }
-                        if p.pos_y <= 12.0 {
-                            p.pos_y = 12.0;
+                        if p.pos_y <= ground_y {
+                            p.pos_y = ground_y;
                             p.vel_y = 0.0;
                             p.physx_state = PHYSX_WALKING;
                         }
                     } else {
-                        // Landed on Bermuda: roam toward safe zone center (0, 0) with waypoint jitter
+                        // Landed on Bermuda: roam around assigned POI (Hangar .. Clock Tower)
+                        let ground_y = estimate_bermuda_ground_y(p.pos_x);
+                        p.pos_y = ground_y;
                         let dx = p.target_x - p.pos_x;
                         let dz = p.target_z - p.pos_z;
                         let dist = (dx * dx + dz * dz).sqrt();
                         if dist < 4.0 {
+                            let (poi_x, _, poi_z) = BERMUDA_POI_COORDS[idx % BERMUDA_POI_COORDS.len()];
                             let angle = ((idx as f32) * 1.618 + self.created_at.elapsed().as_secs_f32() * 0.15)
                                 % std::f32::consts::TAU;
-                            let r = 30.0 + ((idx * 17) % 240) as f32;
-                            p.target_x = angle.cos() * r;
-                            p.target_z = angle.sin() * r;
+                            let r = 20.0 + ((idx * 17) % 80) as f32;
+                            p.target_x = (poi_x + angle.cos() * r).clamp(60.0, 2380.0);
+                            p.target_z = (poi_z + angle.sin() * r).clamp(-630.0, 80.0);
                         } else {
                             let speed = 5.2f32;
                             let nx = dx / dist;
@@ -382,20 +441,20 @@ fn pick_catalog_slice(prefix: u32, fallback: u32) -> Vec<u32> {
 }
 
 fn generate_plane_route(rng: &mut Rng) -> PlaneRoute {
-    // Bermuda playable bounds approx [-450, 450] on X/Z
-    let angle = rng.f32_unit() * std::f32::consts::TAU;
-    let radius = 620.0f32;
-    let sx = angle.cos() * radius;
-    let sz = angle.sin() * radius;
-    // Slight offset so route does not always cross dead-center
-    let offset_x = (rng.f32_unit() - 0.5) * 180.0;
-    let offset_z = (rng.f32_unit() - 0.5) * 180.0;
+    // Real Bermuda corridor: Hangar (85, 48) <-> Clock Tower (2340, -580) (~2350m => ~58 m/s over 40s)
+    let jitter_z = (rng.f32_unit() - 0.5) * 120.0;
+    let reverse = (rng.next_u64() & 1) == 1;
+    let (sx, sz, ex, ez) = if reverse {
+        (2340.0, -580.0 + jitter_z, 85.0, 48.0 + jitter_z)
+    } else {
+        (85.0, 48.0 + jitter_z, 2340.0, -580.0 + jitter_z)
+    };
     PlaneRoute {
-        start_x: sx + offset_x,
-        start_z: sz + offset_z,
-        end_x: -sx + offset_x,
-        end_z: -sz + offset_z,
-        altitude: 420.0,
+        start_x: sx,
+        start_z: sz,
+        end_x: ex,
+        end_z: ez,
+        altitude: 350.0,
         duration_secs: PLANE_FLIGHT_SECS,
     }
 }
@@ -435,7 +494,7 @@ pub fn generate_bots(match_id: u64, count: usize) -> Vec<MatchParticipant> {
         let drop_progress = 0.12 + rng.f32_unit() * 0.73;
 
         let angle = (idx as f32) * std::f32::consts::TAU / (count.max(1) as f32);
-        let radius = 10.0 + ((idx % 5) as f32) * 2.5;
+        let radius = 15.0 + ((idx % 5) as f32) * 2.5; // 15..25m around (0, -67.5, 0)
         let sx = angle.cos() * radius;
         let sz = angle.sin() * radius;
         bots.push(MatchParticipant {
@@ -454,7 +513,7 @@ pub fn generate_bots(match_id: u64, count: usize) -> Vec<MatchParticipant> {
             kills: 0,
             hp: 200,
             pos_x: sx,
-            pos_y: 12.0,
+            pos_y: WAITING_ISLAND_Y,
             pos_z: sz,
             vel_x: 0.0,
             vel_y: 0.0,
@@ -505,7 +564,7 @@ pub async fn create_bermuda_match(
         kills: 0,
         hp: 200,
         pos_x: 0.0,
-        pos_y: 12.0,
+        pos_y: WAITING_ISLAND_Y,
         pos_z: 0.0,
         vel_x: 0.0,
         vel_y: 0.0,
@@ -531,6 +590,7 @@ pub async fn create_bermuda_match(
         },
         phase: MatchPhase::WaitingIsland,
         created_at: Instant::now(),
+        battle_started_at: None,
         island_duration_secs: WAITING_ISLAND_SECS,
         plane_route,
         participants,

@@ -103,8 +103,8 @@ flowchart LR
 | **Optional Skin CDN** | Transparent `reqwest` proxy with atomic disk caching in `server/cdn_cache/` | ![Done](https://img.shields.io/badge/READY-238636?style=flat-square) |
 | **TCP Matchmaking** | Instant Solo Bermuda room creation & `MM_SUSS_NTF` handoff to `:9100` | ![Done](https://img.shields.io/badge/READY-238636?style=flat-square) |
 | **RUDP + TEA Transport** | 12-byte header, CRC7, 16-round LE QQ TEA-CBC, `OrderID`/`SequenceID` tracking | ![Done](https://img.shields.io/badge/READY-238636?style=flat-square) |
-| **Bermuda Waiting Island & Plane** | 50-player spawn, packed Solo `team_id`, `PRI` HP 200/200, `GRI` Alive=50, `BATTLE_START` | ![Testing](https://img.shields.io/badge/TESTING-d29922?style=flat-square) |
-| **Full BR Combat & End-of-Match** | Ground loot pickup (`111`), bot AI combat, shrinking safe zone, `MATCH_END (103)` Booyah | ![Planned](https://img.shields.io/badge/NEXT-30363d?style=flat-square) |
+| **Bermuda Island, Plane & Movement** | 50-player spawn, `BIND_PRI (118)`, `PRI` HP 200/200, `GRI` Alive=50, `BATTLE_START`, parachute drop & free movement across Bermuda | ![Done](https://img.shields.io/badge/READY-238636?style=flat-square) |
+| **Bot Sync, Loot & BR Combat** | Live 49-bot movement (`2001`), plane speed polish, ground loot pickup (`111`), bot AI combat, `MATCH_END (103)` Booyah | ![In Progress](https://img.shields.io/badge/IN%20PROGRESS-d29922?style=flat-square) |
 
 ---
 
@@ -164,7 +164,13 @@ mitmweb \
   -s ~/projects/bermuda-emu/redirect.py
 ```
 
-Point Waydroid's HTTP proxy to `<host-ip>:8888` with the mitmproxy CA certificate installed, then launch **Free Fire 1.94.1 (OB37)**.
+Point Waydroid's HTTP proxy to `<host-ip>:8888` with the mitmproxy CA certificate installed. To enable in-game HUD touch controls (joystick, jump, crouch, punch, `EJECT`) with a mouse in Waydroid, enable fake touch for the package and restart the Waydroid session:
+
+```bash
+waydroid prop set persist.waydroid.fake_touch "com.dts.freefireth"
+```
+
+Then launch **Free Fire 1.94.1 (OB37)**.
 
 ---
 
@@ -173,8 +179,9 @@ Point Waydroid's HTTP proxy to `<host-ip>:8888` with the mitmproxy CA certificat
 - [x] Full OB37 login chain (`ver.php` &rarr; `MajorLogin` &rarr; `GetLoginData` &rarr; `LoginGetDesc`)
 - [x] SQLite profile &amp; per-avatar wardrobe persistence + local caching CDN proxy
 - [x] TCP matchmaking handoff &amp; RUDP/TEA battle handshake
-- [x] 50-player Waiting Island spawn, 5 Hz bot movement sync, packed Solo `team_id`, `PRI`/`GRI` replication
-- [ ] Verify plane flight, parachute deployment &amp; unlocked local player controls in-game
+- [x] 50-player Waiting Island spawn, packed Solo `team_id`, `BIND_PRI (118)` + `PRI` (`UINT16` HP 200/200) &amp; `GRI` (`Alive = 50`) replication
+- [x] Battle scene transition (`BATTLE_START`), parachute drop &amp; unlocked local player movement/controls across Bermuda (Hangar &rarr; Clock Tower)
+- [ ] Polish 5 Hz bot movement sync (`2001`) on Waiting Island &amp; Bermuda + smooth plane flight timing
 - [ ] Implement `RUDP_PICKUP_INVENTORY (111)`, full weapon combat &amp; bot-vs-bot fights
 - [ ] Implement `RUDP_MATCH_END (103)` (Booyah screen &amp; return to lobby with match stats)
 

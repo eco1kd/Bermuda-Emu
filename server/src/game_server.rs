@@ -35,7 +35,11 @@ pub const CMD_RUDP_BATTLE_START: u16 = 110;
 pub const CMD_RUDP_ADD_PICKUP: u16 = 114;
 pub const CMD_RUDP_SYNC_SCENE_INFO: u16 = 116;
 pub const CMD_RUDP_SAFE_ZONE_CHANGE: u16 = 117;
+pub const CMD_RUDP_BIND_PRI: u16 = 118;
 pub const CMD_RUDP_JOIN_MATCH_FINISHED: u16 = 130;
+pub const CMD_RUDP_CLIENT_CLOTHES: u16 = 309;
+pub const CMD_RUDP_MANUAL_ZONE_ENTEROREXIT: u16 = 323;
+pub const CMD_RUDP_SEND_ANOINFO: u16 = 431;
 pub const CMD_RUDP_JOIN_MATCH_POST: u16 = 448;
 pub const CMD_RUDP_SEND_ANOINFOEXT: u16 = 453;
 pub const CMD_RUDP_VAR_SYNC_PRI_DATA: u16 = 1900;
@@ -371,6 +375,8 @@ struct PeerSession {
     next_server_seq: u16,
     next_server_order: u16,
     joined: bool,
+    scene_synced: bool,
+    logged_2001_phase: Option<MatchPhase>,
 }
 
 impl PeerSession {
@@ -463,8 +469,11 @@ pub fn serialize_join_match_res(room: &MatchRoom, local_player_id: u32) -> Vec<u
     out.extend_from_slice(&0u32.to_le_bytes()); // BIOFIHHONMO: ECUSTOMROOM_ROLE_NONE
     out.extend_from_slice(&0u32.to_le_bytes()); // JFDAPOOOPIO: ECUSTOMROOM_TYPE_NONE
 
-    // Inline PGKJDKIJGJD (PlaneRoute)
-    out.extend_from_slice(&0i16.to_le_bytes()); // NBIGPDPIAML
+    // Inline PGKJDKIJGJD (PlaneRoute -> AirtransportParams.Init @ 0x1d1abb4):
+    //   NBIGPDPIAML (i16) -> StartJump = NBIGPDPIAML / distance (-100 => StartJump < 0 so CanJump() `t > StartJump` is true immediately!)
+    //   OAFIILGIPNI (f32) -> EndJump / EndJumpMax ratio (0.90 => ~36s across Bermuda at Duration=40s)
+    //   FIENEODBPNI (f32) -> EndJumpDeltaMin ratio (0.05 => EndJumpMin = 0.85)
+    out.extend_from_slice(&(-100i16).to_le_bytes()); // NBIGPDPIAML
     write_vec3i(
         &mut out,
         (room.plane_route.start_x * 100.0) as i32,
@@ -477,8 +486,8 @@ pub fn serialize_join_match_res(room: &MatchRoom, local_player_id: u32) -> Vec<u
         (room.plane_route.altitude * 100.0) as i32,
         (room.plane_route.end_z * 100.0) as i32,
     );
-    out.extend_from_slice(&80.0f32.to_le_bytes()); // OAFIILGIPNI (plane speed)
-    out.extend_from_slice(&room.plane_route.duration_secs.to_le_bytes()); // FIENEODBPNI (duration)
+    out.extend_from_slice(&0.90f32.to_le_bytes()); // OAFIILGIPNI (EndJump ratio)
+    out.extend_from_slice(&0.05f32.to_le_bytes()); // FIENEODBPNI (EndJumpDeltaMin ratio)
 
     out.extend_from_slice(&0i16.to_le_bytes()); // List<int> GJGPMHJJOCE (empty)
     out.extend_from_slice(&0i16.to_le_bytes()); // List<uint> KBCPCCKGGBE (empty)
@@ -610,9 +619,9 @@ pub fn serialize_join_match_finished() -> Vec<u8> {
     vec![0u8, 0u8, 0u8]
 }
 
-/// Exact binary layout of OB37 `message.DEELDAEOOPN` (`CMD_UDP_SYNC_SERVER_TIME = 2000`).
-pub fn serialize_sync_server_time(elapsed_ms: u32) -> Vec<u8> {
-    elapsed_ms.to_le_bytes().to_vec()
+/// Exact binary layout of OB37 `message.DEELDAEOOPN` (`CMD_UDP_SYNC_SERVER_TIME = 2000`, in seconds).
+pub fn serialize_sync_server_time(elapsed_secs: u32) -> Vec<u8> {
+    elapsed_secs.to_le_bytes().to_vec()
 }
 
 /// Exact binary layout of OB37 `message.JAKKPBMHLAI` (`CMD_RUDP_BATTLE_START = 110`),
@@ -627,34 +636,101 @@ pub fn serialize_battle_start(match_id: u64, start_time_ms: u64) -> Vec<u8> {
 }
 
 /// Exact binary layout of OB37 `RUDP_VAR_SYNC_GRI_DATA = 1901` (`SEND_OPT_VAR_RELIABLE = 5`),
-/// verified against `ReplicationDataPool.SyncReplicationData` @ 0x3f5779c:
-/// `u16 payload_bytes = 3` + `u16 var_count = 1` + `u8 group_id (1=UINT8)` + `u8 var_id (0=ALIVE_PLAYERCOUNT)` + `u8 alive`.
+/// verified instruction-by-instruction against `ReplicationDataPool.SyncReplicationData` @ 0x3f5779c:
+/// `u16 payload_bytes = 3` (NO `var_count`!) + `u8 group_id (1=UINT8)` + `u8 var_id (0=ALIVE_PLAYERCOUNT)` + `u8 alive`.
 pub fn serialize_gri_alive_count(alive_count: u8) -> Vec<u8> {
-    let mut out = Vec::with_capacity(7);
-    out.extend_from_slice(&3u16.to_le_bytes()); // payload_bytes = 3
-    out.extend_from_slice(&1u16.to_le_bytes()); // var_count = 1
+    let mut out = Vec::with_capacity(5);
+    out.extend_from_slice(&3u16.to_le_bytes()); // payload_bytes = 3 (1+1+1)
     out.push(1u8); // EReplicationInfoGroup::UINT8 = 1
     out.push(0u8); // EGRI_ALIVE_PLAYERCOUNT = 0
     out.push(alive_count);
     out
 }
 
+/// Exact binary layout of OB37 `message.IJFFCCLHLHK` (`CMD_RUDP_BIND_PRI = 118`),
+/// verified against `JPBEOILPAAA` @ 0x1bb14c4 and `FJAMLLEPEKN.UnSerialize` @ 0x420c3f8:
+/// `i16 count` + `count * (u32 rep_id, u8 entity_tag [1 = EPRI_ENTITY_TAG_PLAYER], u32 player_id)`.
+pub fn serialize_bind_pri(entries: &[(u32, u8, u32)]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(2 + entries.len() * 9);
+    out.extend_from_slice(&(entries.len() as i16).to_le_bytes());
+    for &(rep_id, entity_tag, player_id) in entries {
+        out.extend_from_slice(&rep_id.to_le_bytes()); // HLKLDEKEKOJ (0x14): replication_id
+        out.push(entity_tag); // FDMALNPFPOE (0x18): AAAIAPOBKND (1 = EPRI_ENTITY_TAG_PLAYER)
+        out.extend_from_slice(&player_id.to_le_bytes()); // HMGDLNDJNIM (0x1c): packed IHAAMHPPLMG
+    }
+    out
+}
+
 /// Exact binary layout of OB37 `RUDP_VAR_SYNC_PRI_DATA = 1900` (`SEND_OPT_VAR_RELIABLE = 5`),
-/// verified against `DNCBMEDLPGP` @ 0x1bb29ac + `SyncReplicationData` @ 0x3f5779c:
-/// `u32 entity_id` + `u16 payload_bytes = 12` + `u16 var_count = 2` +
-/// `(INT32=4, EPRI_PLAYER_CUR_HP=0, cur_hp)` + `(INT32=4, EPRI_PLAYER_MAX_HP=1, max_hp)`.
-pub fn serialize_pri_player_hp(entity_id: u32, cur_hp: i32, max_hp: i32) -> Vec<u8> {
-    let mut out = Vec::with_capacity(20);
-    out.extend_from_slice(&entity_id.to_le_bytes()); // ReplicationEntity ID (packed player_id)
-    out.extend_from_slice(&12u16.to_le_bytes()); // payload_bytes = 2 * (1 + 1 + 4) = 12
-    out.extend_from_slice(&2u16.to_le_bytes()); // var_count = 2
-    out.push(4u8); // EReplicationInfoGroup::INT32 = 4
+/// verified instruction-by-instruction against `DNCBMEDLPGP` @ 0x1bb29ac,
+/// `SyncReplicationData` @ 0x3f5779c, and `Player.get_CurHP`/`get_MaxHP` @ 0x1b13b88/0x1b13c8c
+/// (`IRepDataPool` slot 13 = `GetDataUInt16`, i.e. `EReplicationInfoGroup::UINT16 = 3`!):
+/// `u32 entity_id` + `u16 payload_bytes = 8` +
+/// `(UINT16=3, EPRI_PLAYER_CUR_HP=0, cur_hp: u16)` + `(UINT16=3, EPRI_PLAYER_MAX_HP=1, max_hp: u16)`.
+pub fn serialize_pri_player_hp(entity_id: u32, cur_hp: u16, max_hp: u16) -> Vec<u8> {
+    let mut out = Vec::with_capacity(14);
+    out.extend_from_slice(&entity_id.to_le_bytes()); // ReplicationEntity ID (bound via CMD_RUDP_BIND_PRI)
+    out.extend_from_slice(&8u16.to_le_bytes()); // payload_bytes = 2 * (1 + 1 + 2) = 8
+    out.push(3u8); // EReplicationInfoGroup::UINT16 = 3
     out.push(0u8); // EPRI_PLAYER_CUR_HP = 0
     out.extend_from_slice(&cur_hp.to_le_bytes());
-    out.push(4u8); // EReplicationInfoGroup::INT32 = 4
+    out.push(3u8); // EReplicationInfoGroup::UINT16 = 3
     out.push(1u8); // EPRI_PLAYER_MAX_HP = 1
     out.extend_from_slice(&max_hp.to_le_bytes());
     out
+}
+
+async fn send_pri_gri_sync(
+    sess: &mut PeerSession,
+    room: &MatchRoom,
+    udp_sock: &UdpSocket,
+    peer: SocketAddr,
+    include_all_bots: bool,
+) {
+    let total = room.participants.len();
+    let limit = if include_all_bots { total } else { total.min(1) };
+
+    // Bind Player ReplicationEntity IDs (CMD_RUDP_BIND_PRI = 118) before syncing PRI vars (1900)
+    if include_all_bots && total > 0 {
+        let mut bindings = Vec::with_capacity(total);
+        for idx in 0..total {
+            let slot = (idx as u32) + 1;
+            let packed_pid = pack_player_id(slot as u8, slot);
+            bindings.push((packed_pid, 1u8, packed_pid)); // 1 = EPRI_ENTITY_TAG_PLAYER
+        }
+        let bind_pkt = sess.make_reliable_packet(CMD_RUDP_BIND_PRI, &serialize_bind_pri(&bindings));
+        let _ = udp_sock.send_to(&bind_pkt, peer).await;
+    }
+
+    for idx in 0..limit {
+        let slot = (idx as u32) + 1;
+        let packed_pid = pack_player_id(slot as u8, slot);
+        let hp = room.participants[idx].hp;
+        let pri_pkt = sess.make_var_reliable_packet(
+            CMD_RUDP_VAR_SYNC_PRI_DATA,
+            &serialize_pri_player_hp(packed_pid, hp, 200),
+        );
+        let _ = udp_sock.send_to(&pri_pkt, peer).await;
+    }
+    let alive_now = room.participants.iter().filter(|p| p.alive).count() as u8;
+    let gri_pkt = sess.make_var_reliable_packet(
+        CMD_RUDP_VAR_SYNC_GRI_DATA,
+        &serialize_gri_alive_count(alive_now),
+    );
+    let _ = udp_sock.send_to(&gri_pkt, peer).await;
+
+    // Activate 3D scene entities for ALL 50 players (human + 49 bots) via CMD_RUDP_SYNC_SCENE_INFO (116)
+    if include_all_bots {
+        for idx in 0..total {
+            let slot = (idx as u32) + 1;
+            let packed_pid = pack_player_id(slot as u8, slot);
+            let sc_pkt = sess.make_reliable_packet(
+                CMD_RUDP_SYNC_SCENE_INFO,
+                &serialize_sync_scene_info(packed_pid, true),
+            );
+            let _ = udp_sock.send_to(&sc_pkt, peer).await;
+        }
+    }
 }
 
 /// Exact binary layout of OB37 `message.OOAFJKADHIK` (`CMD_RUDP_SYNC_SCENE_INFO = 116`):
@@ -883,8 +959,7 @@ pub async fn run(addr: &str, matches: MatchRegistry) -> std::io::Result<()> {
                             }
                             match new_phase {
                                 MatchPhase::InPlane => {
-                                    let bs_payload =
-                                        serialize_battle_start(room.match_id, room.match_id);
+                                    let bs_payload = serialize_battle_start(room.match_id, 0);
                                     let bs_pkt = sess.make_reliable_packet(
                                         CMD_RUDP_BATTLE_START,
                                         &bs_payload,
@@ -957,14 +1032,19 @@ pub async fn run(addr: &str, matches: MatchRegistry) -> std::io::Result<()> {
                             }
                         }
 
-                        // 1 Hz server time sync (CMD_UDP_SYNC_SERVER_TIME = 2000)
-                        if sim_tick % 5 == 0 {
-                            let elapsed_ms = room.created_at.elapsed().as_millis() as u32;
+                        // Server time sync (CMD_UDP_SYNC_SERVER_TIME = 2000, in seconds):
+                        // 5 Hz (every 200ms) while InPlane for smooth AirTransporter interpolation, 1 Hz otherwise.
+                        if room.phase == MatchPhase::InPlane || sim_tick % 5 == 0 {
+                            let elapsed_secs = room.battle_elapsed_secs();
                             let time_pkt = build_unreliable_packet(
                                 CMD_UDP_SYNC_SERVER_TIME,
-                                serialize_sync_server_time(elapsed_ms),
+                                serialize_sync_server_time(elapsed_secs),
                             );
                             let _ = udp_sock.send_to(&time_pkt, peer).await;
+                        }
+                        // 1 Hz PRI/GRI refresh
+                        if sim_tick % 5 == 0 {
+                            send_pri_gri_sync(sess, room, &udp_sock, peer, false).await;
                         }
 
                         // 5 Hz bot movement broadcast in batches of 16 (CMD_UDP_PLAYER_STATE_SYNC = 2001)
@@ -976,7 +1056,23 @@ pub async fn run(addr: &str, matches: MatchRegistry) -> std::io::Result<()> {
                             .filter(|(_, p)| p.alive)
                             .map(|(idx, p)| ((idx + 1) as u8, p))
                             .collect();
-                        let tick_ms = room.created_at.elapsed().as_millis() as i32;
+                        let tick_ms = room.battle_elapsed_ms() as i32;
+                        if sess.logged_2001_phase != Some(room.phase) {
+                            sess.logged_2001_phase = Some(room.phase);
+                            if let Some(&(bid, b)) = alive_bots.first() {
+                                tracing::info!(
+                                    "[GameUDP] -> Streaming 5Hz 2001 batches to {} (phase={:?}, bots={}, sample bot #{} at ({:.1},{:.1},{:.1}) state={})",
+                                    peer,
+                                    room.phase,
+                                    alive_bots.len(),
+                                    bid,
+                                    b.pos_x,
+                                    b.pos_y,
+                                    b.pos_z,
+                                    b.physx_state
+                                );
+                            }
+                        }
                         for chunk in alive_bots.chunks(16) {
                             let batch = serialize_player_state_batch(tick_ms, sim_tick, chunk);
                             let pkt = build_unreliable_packet(CMD_UDP_PLAYER_STATE_SYNC, batch);
@@ -1043,6 +1139,8 @@ pub async fn run(addr: &str, matches: MatchRegistry) -> std::io::Result<()> {
                                 dec_info
                             );
 
+                            // Replace any stale UDP socket (e.g. WaitingIsland 1st socket) bound to this match
+                            sessions.retain(|&addr, s| addr == peer || s.match_id != match_id);
                             sessions.insert(
                                 peer,
                                 PeerSession {
@@ -1053,6 +1151,8 @@ pub async fn run(addr: &str, matches: MatchRegistry) -> std::io::Result<()> {
                                     next_server_seq: 1,
                                     next_server_order: 0, // UDPReliableTracking.m_RequiredOrderID starts at 0!
                                     joined: false,
+                                    scene_synced: false,
+                                    logged_2001_phase: None,
                                 },
                             );
                             let res = build_hello_res(&secret, 0, 0);
@@ -1161,10 +1261,21 @@ pub async fn run(addr: &str, matches: MatchRegistry) -> std::io::Result<()> {
                             let already_joined = sessions.get(&peer).map(|s| s.joined).unwrap_or(false);
                             if !already_joined {
                                 let room_opt = {
-                                    let map = udp_matches.lock().await;
-                                    map.get(&req_match_id)
-                                        .or_else(|| map.values().max_by_key(|r| r.created_at))
-                                        .cloned()
+                                    let mut map = udp_matches.lock().await;
+                                    let key = if map.contains_key(&req_match_id) {
+                                        Some(req_match_id)
+                                    } else {
+                                        map.values().max_by_key(|r| r.created_at).map(|r| r.match_id)
+                                    };
+                                    key.and_then(|k| {
+                                        let r = map.get_mut(&k)?;
+                                        // When the 2nd UDP socket joins the Battle scene in InPlane,
+                                        // reset the plane timer to t=0 so the plane starts at route start!
+                                        if r.phase == MatchPhase::InPlane {
+                                            r.reset_battle_timer();
+                                        }
+                                        Some(r.clone())
+                                    })
                                 };
 
                                 if let (Some(sess), Some(room)) = (sessions.get_mut(&peer), room_opt) {
@@ -1209,14 +1320,11 @@ pub async fn run(addr: &str, matches: MatchRegistry) -> std::io::Result<()> {
                                                 crate::bots::PHYSX_ONBOARD,
                                             )
                                         } else {
-                                            let angle = (idx as f32) * std::f32::consts::TAU
-                                                / (total.max(1) as f32);
-                                            let radius_cm = if idx == 0 { 0.0 } else { 1500.0 };
                                             (
                                                 (
-                                                    (angle.cos() * radius_cm) as i32,
-                                                    1200,
-                                                    (angle.sin() * radius_cm) as i32,
+                                                    (part.pos_x * 100.0) as i32,
+                                                    (part.pos_y * 100.0) as i32,
+                                                    (part.pos_z * 100.0) as i32,
                                                 ),
                                                 crate::bots::PHYSX_WALKING,
                                             )
@@ -1254,31 +1362,13 @@ pub async fn run(addr: &str, matches: MatchRegistry) -> std::io::Result<()> {
                                     );
                                     let _ = udp_sock.send_to(&fin_pkt, peer).await;
 
-                                    // 4. Send PRI HP 200/200 (cmd=1900) for local player + bots so HUD shows 200/200 & controls unlock
-                                    for idx in 0..total {
-                                        let slot = (idx as u32) + 1;
-                                        let packed_pid = pack_player_id(slot as u8, slot);
-                                        let hp = room.participants[idx].hp as i32;
-                                        let pri_pkt = sess.make_var_reliable_packet(
-                                            CMD_RUDP_VAR_SYNC_PRI_DATA,
-                                            &serialize_pri_player_hp(packed_pid, hp, 200),
-                                        );
-                                        let _ = udp_sock.send_to(&pri_pkt, peer).await;
-                                    }
+                                    // 4-5. Send BIND_PRI (118) + PRI HP 200/200 (1900) + GRI AlivePlayerCount (1901) + SYNC_SCENE_INFO (116 x50)
+                                    send_pri_gri_sync(sess, &room, &udp_sock, peer, true).await;
 
-                                    // 5. Send GRI AlivePlayerCount = 50 (cmd=1901, SEND_OPT_VAR_RELIABLE=5)
-                                    let gri_pkt = sess.make_var_reliable_packet(
-                                        CMD_RUDP_VAR_SYNC_GRI_DATA,
-                                        &serialize_gri_alive_count(total as u8),
-                                    );
-                                    let _ = udp_sock.send_to(&gri_pkt, peer).await;
-
-                                    // 6. Send initial server time sync (2000) & safe zone (117)
+                                    // 6. Send initial server time sync (2000, in seconds) & safe zone (117)
                                     let time_pkt = build_unreliable_packet(
                                         CMD_UDP_SYNC_SERVER_TIME,
-                                        serialize_sync_server_time(
-                                            room.created_at.elapsed().as_millis() as u32,
-                                        ),
+                                        serialize_sync_server_time(room.battle_elapsed_secs()),
                                     );
                                     let _ = udp_sock.send_to(&time_pkt, peer).await;
 
@@ -1308,11 +1398,43 @@ pub async fn run(addr: &str, matches: MatchRegistry) -> std::io::Result<()> {
                         CMD_UDP_SYNC_SERVER_TIME => {
                             tracing::trace!("[GameUDP] C2S SYNC_SERVER_TIME ({}B)", pkt.data.len());
                         }
-                        CMD_RUDP_SEND_ANOINFOEXT => {
+                        CMD_RUDP_CLIENT_CLOTHES | CMD_RUDP_MANUAL_ZONE_ENTEROREXIT => {
+                            if UdpMsgPacket::is_reliable(pkt.cmd, pkt.send_option) {
+                                let ack = build_ack_res(pkt.sequence_id, 1);
+                                let _ = udp_sock.send_to(&ack, peer).await;
+                            }
+                            if let Some(sess) = sessions.get_mut(&peer) {
+                                if !sess.scene_synced {
+                                    sess.scene_synced = true;
+                                    let room_opt = {
+                                        let map = udp_matches.lock().await;
+                                        map.get(&sess.match_id).cloned()
+                                    };
+                                    if let Some(room) = room_opt {
+                                        send_pri_gri_sync(sess, &room, &udp_sock, peer, true).await;
+                                        tracing::info!(
+                                            "[GameUDP] Scene ready cmd={} from {} (1st time) -> re-sent BIND_PRI (118) + PRI HP 200/200 (1900 x{}) + GRI Alive (1901) + SYNC_SCENE_INFO (116 x{})",
+                                            pkt.cmd,
+                                            peer,
+                                            room.participants.len(),
+                                            room.participants.len()
+                                        );
+                                    }
+                                } else {
+                                    tracing::debug!(
+                                        "[GameUDP] Zone/clothes cmd={} from {} (already synced, ACKed)",
+                                        pkt.cmd,
+                                        peer
+                                    );
+                                }
+                            }
+                        }
+                        CMD_RUDP_SEND_ANOINFO | CMD_RUDP_SEND_ANOINFOEXT => {
                             let ack = build_ack_res(pkt.sequence_id, 1);
                             let _ = udp_sock.send_to(&ack, peer).await;
                             tracing::debug!(
-                                "[GameUDP] ANOINFOEXT (cmd=453) from {} seq={} ({}B)",
+                                "[GameUDP] ANOINFO (cmd={}) from {} seq={} ({}B)",
+                                pkt.cmd,
                                 peer,
                                 pkt.sequence_id,
                                 pkt.data.len()
@@ -1606,6 +1728,8 @@ mod tests {
             next_server_seq: 1,
             next_server_order: 0,
             joined: false,
+            scene_synced: false,
+            logged_2001_phase: None,
         };
 
         let join_bytes = serialize_join_match_res(&room, 1);
@@ -1699,15 +1823,38 @@ mod tests {
         assert_eq!(u64::from_le_bytes(bs[4..12].try_into().unwrap()), room.match_id);
         assert_eq!(u64::from_le_bytes(bs[12..20].try_into().unwrap()), room.match_id);
 
-        // GRI AlivePlayerCount = 50 (payload_bytes=3, var_count=1, UINT8=1, varID=0, alive=50 -> 7B)
+        // GRI AlivePlayerCount = 50 (payload_bytes=3, UINT8=1, varID=0, alive=50 -> 5B, NO var_count)
         let gri = serialize_gri_alive_count(50);
-        assert_eq!(gri, vec![3, 0, 1, 0, 1, 0, 50]);
+        assert_eq!(gri, vec![3, 0, 1, 0, 50]);
 
-        // PRI Player HP = 200/200 (entity_id=0x01000001, payload_bytes=12, var_count=2 -> 20B)
-        let pri = serialize_pri_player_hp(pack_player_id(1, 1), 200, 200);
-        assert_eq!(pri.len(), 20);
+        // BIND_PRI (118): i16 count + count * (u32 rep_id, u8 tag=1, u32 player_id)
+        let pid1 = pack_player_id(1, 1);
+        let bind = serialize_bind_pri(&[(pid1, 1, pid1)]);
+        assert_eq!(bind.len(), 11);
+        assert_eq!(i16::from_le_bytes(bind[0..2].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(bind[2..6].try_into().unwrap()), pid1);
+        assert_eq!(bind[6], 1);
+        assert_eq!(u32::from_le_bytes(bind[7..11].try_into().unwrap()), pid1);
+
+        // PRI Player HP = 200/200 (entity_id=0x01000001, payload_bytes=8, UINT16=3 -> 14B)
+        let pri = serialize_pri_player_hp(pid1, 200, 200);
+        assert_eq!(pri.len(), 14);
         assert_eq!(u32::from_le_bytes(pri[0..4].try_into().unwrap()), 0x0100_0001);
-        assert_eq!(u16::from_le_bytes(pri[4..6].try_into().unwrap()), 12);
-        assert_eq!(u16::from_le_bytes(pri[6..8].try_into().unwrap()), 2);
+        assert_eq!(u16::from_le_bytes(pri[4..6].try_into().unwrap()), 8);
+        assert_eq!(pri[6], 3); // UINT16
+        assert_eq!(pri[7], 0); // EPRI_PLAYER_CUR_HP
+        assert_eq!(u16::from_le_bytes(pri[8..10].try_into().unwrap()), 200);
+        assert_eq!(pri[10], 3); // UINT16
+        assert_eq!(pri[11], 1); // EPRI_PLAYER_MAX_HP
+        assert_eq!(u16::from_le_bytes(pri[12..14].try_into().unwrap()), 200);
+
+        // Plane timer starts at 0ms when entering InPlane
+        room.phase = MatchPhase::InPlane;
+        room.reset_battle_timer();
+        assert!(room.battle_elapsed_ms() < 500);
+        let (px, _py, pz, t) = room.plane_position();
+        assert!(t < 0.05);
+        assert!((px - room.plane_route.start_x).abs() < 80.0);
+        assert!((pz - room.plane_route.start_z).abs() < 80.0);
     }
 }
