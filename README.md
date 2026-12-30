@@ -12,7 +12,7 @@
   <img src="https://img.shields.io/badge/Client-1.94.1%20(OB37)-1f6feb?style=for-the-badge" alt="Client 1.94.1 OB37" />
   <img src="https://img.shields.io/badge/Protocol-HTTP%20%7C%20TCP%20%7C%20RUDP%20%2B%20TEA-238636?style=for-the-badge" alt="Protocols" />
   <img src="https://img.shields.io/badge/Database-SQLite%20(Bundled)-003B57?style=for-the-badge&logo=sqlite&logoColor=white" alt="SQLite" />
-  <img src="https://img.shields.io/badge/Tests-7%2F7%20Passing-2ea043?style=for-the-badge" alt="Tests" />
+  <img src="https://img.shields.io/badge/Tests-8%2F8%20Passing-2ea043?style=for-the-badge" alt="Tests" />
 </p>
 
 </div>
@@ -54,11 +54,11 @@
     </td>
     <td width="50%" valign="top">
       <h3>49-Bot Bermuda BR Engine</h3>
-      <p><code>5 Hz</code> simulation loop &middot; <code>bots.rs</code> + <code>game_server.rs</code></p>
+      <p><code>20 Hz</code> simulation loop &middot; <code>bots.rs</code> + <code>game_server.rs</code></p>
       <ul>
         <li>Generates 49 unique bots with valid OB37 clothes, levels, ranks, and drop zones across Bermuda</li>
         <li>Packed Solo <code>IHAAMHPPLMG</code> team IDs (<code>team &lt;&lt; 24 | slot</code>) for 50 independent Solo teams</li>
-        <li>Phase state machine (<code>WaitingIsland</code> &rarr; <code>InPlane</code> &rarr; <code>Battle</code>), 5 Hz batched <code>PLAYER_STATE_SYNC (2001)</code>, safe zone (<code>117</code>), ground pickups (<code>114</code>), and damage/kill handling (<code>106/107</code>)</li>
+        <li>Phase state machine (<code>WaitingIsland</code> &rarr; <code>InPlane</code> &rarr; <code>Battle</code>), 20 Hz batched <code>PLAYER_STATE_SYNC (2001)</code>, OB37 binary navigation grid (<code>bermuda_nav.bin</code>) for collision/heightmap, safe zone (<code>117</code>), ground pickups (<code>114</code>), and damage/kill handling (<code>106/107</code>)</li>
       </ul>
     </td>
   </tr>
@@ -77,7 +77,8 @@ flowchart LR
     Game["Battle Server (RUDP + TEA)<br/>UDP/TCP (:9100)"]
     DB[("SQLite<br/>bermuda.db")]
     CDN[("Local CDN Cache<br/>server/cdn_cache/")]
-    Reg["MatchRegistry<br/>50-Player Rooms & 5Hz Sim"]
+    Nav["OB37 Binary Nav Grid<br/>bermuda_nav.bin"]
+    Reg["MatchRegistry<br/>50-Player Rooms & 20Hz Sim"]
 
     Client -->|"HTTPS API & Optional CDN"| Proxy
     Proxy -->|"127.0.0.1:8080"| HTTP
@@ -90,6 +91,7 @@ flowchart LR
 
     Client <-->|"RUDP 12B + CRC7 + QQ TEA-CBC"| Game
     Game <--> Reg
+    Reg --> Nav
 ```
 
 ---
@@ -104,7 +106,7 @@ flowchart LR
 | **TCP Matchmaking** | Instant Solo Bermuda room creation & `MM_SUSS_NTF` handoff to `:9100` | ![Done](https://img.shields.io/badge/READY-238636?style=flat-square) |
 | **RUDP + TEA Transport** | 12-byte header, CRC7, 16-round LE QQ TEA-CBC, `OrderID`/`SequenceID` tracking | ![Done](https://img.shields.io/badge/READY-238636?style=flat-square) |
 | **Bermuda Island, Plane & Movement** | 50-player spawn, `BIND_PRI (118)`, `PRI` HP 200/200, `GRI` Alive=50, `BATTLE_START`, parachute drop & free movement across Bermuda | ![Done](https://img.shields.io/badge/READY-238636?style=flat-square) |
-| **Bot Sync, Loot & BR Combat** | Live 49-bot movement (`2001`), plane speed polish, ground loot pickup (`111`), bot AI combat, `MATCH_END (103)` Booyah | ![In Progress](https://img.shields.io/badge/IN%20PROGRESS-d29922?style=flat-square) |
+| **Bot Sync, Loot & BR Combat** | 20 Hz TEA bot sync (2001), OB37 navmesh collision/heightmap, smooth plane flight (bot AI polish, loot 111 & combat WIP) | ![In Progress](https://img.shields.io/badge/IN%20PROGRESS-d29922?style=flat-square) |
 
 ---
 
@@ -114,16 +116,19 @@ flowchart LR
 bermuda-emu/
 ├── redirect.py                  # mitmproxy addon routing Garena/Free Fire HTTPS traffic to :8080
 ├── scripts/
-│   └── sync_optional_cdn.py     # Optional CDN metadata & bundle helper
+│   ├── sync_optional_cdn.py     # Optional CDN metadata & bundle helper
+│   └── extract_bermuda_nav.py    # Extracts collisions and heights from OBB into BNAV
 └── server/
     ├── Cargo.toml               # Rust 2021 dependencies (tokio, axum, prost, rusqlite, reqwest)
+    ├── data/
+    │   └── bermuda_nav.bin       # Binary OB37 navigation mesh and terrain grid
     └── src/
         ├── main.rs              # Entrypoint: SQLite, MatchRegistry, HTTP :8080, TCP :9000, UDP :9100
         ├── http_auth.rs         # Auth, profile, wardrobe, equipment endpoints & caching CDN proxy
         ├── db.rs                # SQLite schema & persistence for players, outfits, unlocked avatars
         ├── items.rs             # LazyLock wearable item catalog filter (OB01–OB32)
         ├── tcp_lobby.rs         # TCP lobby framing & OB37 matchmaking state machine
-        ├── bots.rs              # 49-bot generator, plane route, phase machine & 5Hz simulation
+        ├── bots.rs              # 49-bot generator, plane route, phase machine & 20Hz simulation
         └── game_server.rs       # RUDP + QQ TEA-CBC battle server, PRI/GRI sync & combat handlers
 ```
 
@@ -181,7 +186,8 @@ Then launch **Free Fire 1.94.1 (OB37)**.
 - [x] TCP matchmaking handoff &amp; RUDP/TEA battle handshake
 - [x] 50-player Waiting Island spawn, packed Solo `team_id`, `BIND_PRI (118)` + `PRI` (`UINT16` HP 200/200) &amp; `GRI` (`Alive = 50`) replication
 - [x] Battle scene transition (`BATTLE_START`), parachute drop &amp; unlocked local player movement/controls across Bermuda (Hangar &rarr; Clock Tower)
-- [ ] Polish 5 Hz bot movement sync (`2001`) on Waiting Island &amp; Bermuda + smooth plane flight timing
+- [x] 20 Hz bot movement sync (`2001`), OB37 navmesh and smooth plane flight timing
+- [ ] Fix remaining bot movement/sync edge cases & implement `RUDP_PICKUP_INVENTORY (111)` + weapon combat
 - [ ] Implement `RUDP_PICKUP_INVENTORY (111)`, full weapon combat &amp; bot-vs-bot fights
 - [ ] Implement `RUDP_MATCH_END (103)` (Booyah screen &amp; return to lobby with match stats)
 

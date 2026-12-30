@@ -374,6 +374,7 @@ struct PeerSession {
     last_seq: u16,
     next_server_seq: u16,
     next_server_order: u16,
+    next_state_sync_seq: u32,
     joined: bool,
     scene_synced: bool,
     logged_2001_phase: Option<MatchPhase>,
@@ -416,6 +417,28 @@ impl PeerSession {
 
     fn make_var_reliable_packet(&mut self, cmd: u16, payload: &[u8]) -> Vec<u8> {
         self.make_reliable_packet_with_opt(cmd, SEND_OPT_VAR_RELIABLE, payload)
+    }
+
+    /// Build an unreliable 8-byte-header UDP packet (`SEND_OPT_NONE = 0`, used by `2000` and `2001`),
+    /// encrypted with the session QQ TEA key (`UDP_FLAG_ENCRYPTION = 1`, verified in `UDPMsgPacket.Unserialize @ 0x3eac114`).
+    fn make_unreliable_packet(&self, cmd: u16, payload: &[u8]) -> Vec<u8> {
+        let (flags, data) = if let Some(key) = self.tea_key {
+            (UDP_FLAG_ENCRYPTION, qq_tea_encrypt(payload, &key))
+        } else {
+            (0, payload.to_vec())
+        };
+
+        UdpMsgPacket {
+            msg_key: UDP_MSG_KEY,
+            crc7: 0,
+            send_option: SEND_OPT_NONE,
+            cmd,
+            sequence_id: 0,
+            order_id: 0,
+            flags,
+            data,
+        }
+        .serialize()
     }
 }
 
@@ -535,7 +558,7 @@ pub fn serialize_player_join(
     out.extend_from_slice(&packed_pid.to_le_bytes()); // IHAAMHPPLMG: packed (team_id << 24) | slot
     write_i32_string(&mut out, &p.nickname); // GCJBNAHBGMD: nickname
     write_vec3i(&mut out, pos_cm.0, pos_cm.1, pos_cm.2); // CCIKDFGDBAM: position (DEACEIFBHJK)
-    write_vec3s(&mut out, 0, 0, 0); // CCDDHEBKMGD: rotation (HJLNLDIMIMK)
+    write_vec3s(&mut out, 0, 0, 100); // CCDDHEBKMGD: upright forward unit vector (0, 0, +1.0) for LookRotation
     out.extend_from_slice(&p.hp.to_le_bytes()); // IABJNDBNDBK: hp (200)
     out.push(if p.is_bot { 1 } else { 0 }); // CBAAEJPGJHB (0x4a): isAI (verified @ 0x1b9673c)
     out.push(physx_state); // GHGCGGOLKIP: physx state (0 = WALKING, 3 = ONBOARD)
@@ -562,8 +585,14 @@ pub fn serialize_player_join(
     out.extend_from_slice(&0u16.to_le_bytes()); // LLHLOCCAJGA: ushort
     out.push(0); // JHKDNBCFKMN: bool
 
-    // 2. CEDJCPLOLNE: uint (packed_pid)
-    out.extend_from_slice(&packed_pid.to_le_bytes());
+    // 2. CEDJCPLOLNE: uint — initial server simulation tick (0u32)!
+    //    Verified in libil2cpp.so:
+    //    - OFEBIEPAIKH @ 0x1b965f4/0x1b96680 passes GKBDLJFGGMI.CEDJCPLOLNE -> KPDKKHAINBH(uint),
+    //      which sets KOMMANDCOCL = m_TickCount - CEDJCPLOLNE so CurrentServerTime() starts at 0.0s
+    //      (AirTransporter.OnFixedUpdate divides CurrentServerTime() by Duration=40.0f).
+    //    - Also seeds each player's last_sync_seq ([player + 0xefc]), checked in
+    //      PushPlayerSyncedStateData (0x21a5960) & LBCGDBDLEKI (0x21a4e44) against 2001's CEDJCPLOLNE!
+    out.extend_from_slice(&0u32.to_le_bytes());
 
     // 3. Inline PKPAMKEDCDC (PlayerAvatarAndClothes)
     out.extend_from_slice(&p.avatar_id.to_le_bytes()); // NIDNCDNNGME: avatar_id
@@ -771,7 +800,16 @@ pub fn serialize_safe_zone_change(
 }
 
 /// Exact binary layout of OB37 `message.CEJMAIHOFMM` (`CMD_UDP_PLAYER_STATE_SYNC = 2001` S2C Batch),
-/// verified against `0x43284e8` + `CIBBLFMOMLK` @ `0x432b8b8`.
+/// verified against `CEJMAIHOFMM.UnSerialize` @ `0x43284e8`, `CIBBLFMOMLK.UnSerialize` @ `0x432b8b8`,
+/// `PushPlayerSyncedStateData` @ `0x21a581c`, and `Player.LBCGDBDLEKI` @ `0x21a4d68`:
+/// - `DHJHFGKPCMC` (`u8`) = 8-bit player slot (`PHAFNFOFFDB`, matches `MatchGame.NIEBEGJADLC` key `2..=50`)
+/// - `CCDDHEBKMGD` (`HJLNLDIMIMK`, `/ 100.0f`) = unit horizontal **forward vector** `(sin(yaw), 0, cos(yaw))`
+///   passed directly into `Quaternion.LookRotation(forward, Vector3.up)` @ `0x21a5a34`!
+/// - `BPAOAHJCOKA` (`NIMNMPMEICG`, `/ 100.0f`) = horizontal movement vector `(vx, vz)` driving running leg animation
+/// - `GHGCGGOLKIP` (`u8`) = `PKCEFACBDMP` (`0 = EPHYSXSTATE_WALKING`, `2 = PARACHUTING`, `3 = ONBOARD`, `4 = SKYDIVING`)
+/// - `KIFHHPBIOHK` (`u8`) = `FBCAHNCLMDC` (`0 = EPHYSXPOSE_STANDING`)
+/// - `IABJNDBNDBK` (`u16`) = `LevelMovePlatform` ObjectID (`0` = world-space movement)
+/// - `CEDJCPLOLNE` (`u32`) = strictly increasing sequence number (dropped at `0x21a4e40` if `<= last_seq`)
 pub fn serialize_player_state_batch(
     server_tick: i32,
     seq: u32,
@@ -781,27 +819,33 @@ pub fn serialize_player_state_batch(
     out.extend_from_slice(&server_tick.to_le_bytes()); // EGOMKONIBMP
     out.extend_from_slice(&(bots.len() as i16).to_le_bytes()); // List<CIBBLFMOMLK> count
     for &(pid, p) in bots {
-        out.push(pid); // DHJHFGKPCMC: player_id (u8)
+        out.push(pid); // DHJHFGKPCMC: player_id slot (u8, 2..=50)
         write_vec3i(
             &mut out,
             (p.pos_x * 100.0) as i32,
             (p.pos_y * 100.0) as i32,
             (p.pos_z * 100.0) as i32,
         );
-        let yaw_fixed = (p.yaw_deg * 10.0) as i16;
-        write_vec3s(&mut out, 0, yaw_fixed, 0); // CCDDHEBKMGD: rot
-        out.extend_from_slice(&0i16.to_le_bytes()); // NIMNMPMEICG.x
-        out.extend_from_slice(&0i16.to_le_bytes()); // NIMNMPMEICG.z
+        // Unit horizontal forward vector scaled by 100 (IBJEJADAJMN divides by 100.0f @ 0x5312768)
+        let rad = p.yaw_deg.to_radians();
+        let fwd_x = (rad.sin() * 100.0).round() as i16;
+        let fwd_z = (rad.cos() * 100.0).round() as i16;
+        write_vec3s(&mut out, fwd_x, 0, fwd_z); // CCDDHEBKMGD: upright forward vector for LookRotation
+        // Horizontal movement vector scaled by 100 (OFALLPCEHGF divides by 100.0f @ 0x5312768)
+        let move_x = (p.vel_x * 100.0).clamp(-30000.0, 30000.0) as i16;
+        let move_z = (p.vel_z * 100.0).clamp(-30000.0, 30000.0) as i16;
+        out.extend_from_slice(&move_x.to_le_bytes()); // BPAOAHJCOKA.x (NIMNMPMEICG)
+        out.extend_from_slice(&move_z.to_le_bytes()); // BPAOAHJCOKA.z (NIMNMPMEICG)
         write_vec3s(
             &mut out,
-            (p.vel_x * 100.0) as i16,
-            (p.vel_y * 100.0) as i16,
-            (p.vel_z * 100.0) as i16,
-        );
-        out.push(p.physx_state); // GHGCGGOLKIP
-        out.push(0); // KIFHHPBIOHK
-        write_vec3s(&mut out, 0, yaw_fixed, 0); // NOHHMEBGHKK: aim_dir
-        out.extend_from_slice(&p.hp.to_le_bytes()); // IABJNDBNDBK: hp
+            move_x,
+            (p.vel_y * 100.0).clamp(-30000.0, 30000.0) as i16,
+            move_z,
+        ); // LMNBBBCKMGB: velocity
+        out.push(p.physx_state); // GHGCGGOLKIP: EPHYSXSTATE_*
+        out.push(0); // KIFHHPBIOHK: EPHYSXPOSE_STANDING = 0
+        write_vec3s(&mut out, fwd_x, 0, fwd_z); // NOHHMEBGHKK: upright aim forward vector
+        out.extend_from_slice(&0u16.to_le_bytes()); // IABJNDBNDBK: LevelMovePlatform ObjectID (0 = world space)
     }
     out.push(0); // CIILMLJIDBJ
     out.extend_from_slice(&seq.to_le_bytes()); // CEDJCPLOLNE
@@ -866,20 +910,6 @@ pub fn serialize_player_dead(
     out
 }
 
-fn build_unreliable_packet(cmd: u16, payload: Vec<u8>) -> Vec<u8> {
-    UdpMsgPacket {
-        msg_key: UDP_MSG_KEY,
-        crc7: 0,
-        send_option: SEND_OPT_NONE,
-        cmd,
-        sequence_id: 0,
-        order_id: 0,
-        flags: 0,
-        data: payload,
-    }
-    .serialize()
-}
-
 fn hex_preview(data: &[u8], max: usize) -> String {
     let mut s = data
         .iter()
@@ -903,7 +933,8 @@ pub async fn run(addr: &str, matches: MatchRegistry) -> std::io::Result<()> {
     let udp_task = tokio::spawn(async move {
         let mut buf = [0u8; 4096];
         let mut sessions: HashMap<SocketAddr, PeerSession> = HashMap::new();
-        let mut sim_interval = tokio::time::interval(Duration::from_millis(200));
+        // 20 Hz (50ms) simulation & 2001 state broadcast for smooth remote bot interpolation
+        let mut sim_interval = tokio::time::interval(Duration::from_millis(50));
         let mut sim_tick: u32 = 0;
 
         loop {
@@ -940,10 +971,10 @@ pub async fn run(addr: &str, matches: MatchRegistry) -> std::io::Result<()> {
                             }
                             transitioned.push((room.match_id, new_phase));
                         }
-                        room.step_simulation(0.2);
+                        room.step_simulation(0.05);
                     }
 
-                    // Push phase transitions, 5Hz bot movement batches, and 1Hz server time
+                    // Push phase transitions, 20Hz bot movement batches, and 1Hz PRI/GRI refresh
                     for (&peer, sess) in sessions.iter_mut() {
                         if !sess.joined {
                             continue;
@@ -1032,22 +1063,17 @@ pub async fn run(addr: &str, matches: MatchRegistry) -> std::io::Result<()> {
                             }
                         }
 
-                        // Server time sync (CMD_UDP_SYNC_SERVER_TIME = 2000, in seconds):
-                        // 5 Hz (every 200ms) while InPlane for smooth AirTransporter interpolation, 1 Hz otherwise.
-                        if room.phase == MatchPhase::InPlane || sim_tick % 5 == 0 {
-                            let elapsed_secs = room.battle_elapsed_secs();
-                            let time_pkt = build_unreliable_packet(
-                                CMD_UDP_SYNC_SERVER_TIME,
-                                serialize_sync_server_time(elapsed_secs),
-                            );
-                            let _ = udp_sock.send_to(&time_pkt, peer).await;
-                        }
-                        // 1 Hz PRI/GRI refresh
-                        if sim_tick % 5 == 0 {
+                        // Note: Do NOT spam CMD_UDP_SYNC_SERVER_TIME (2000) during InPlane/Battle!
+                        // GLNOINIGEOO @ 0x1b97e2c calls KPDKKHAINBH(OPOOLADONDN), which overwrites
+                        // KOMMANDCOCL = TimeService.m_TickCount - OPOOLADONDN. Initial KPDKKHAINBH(0)
+                        // on RUDP_PLAYER_JOIN (101) already anchors CurrentServerTime() = 0.0s, and
+                        // TimeService.UpdateTime() advances m_TickCount smoothly every FixedUpdate frame.
+                        // 1 Hz PRI/GRI refresh (every 20 ticks at 20 Hz)
+                        if sim_tick % 20 == 0 {
                             send_pri_gri_sync(sess, room, &udp_sock, peer, false).await;
                         }
 
-                        // 5 Hz bot movement broadcast in batches of 16 (CMD_UDP_PLAYER_STATE_SYNC = 2001)
+                        // 20 Hz bot movement broadcast in batches of 16 (CMD_UDP_PLAYER_STATE_SYNC = 2001)
                         let alive_bots: Vec<(u8, &MatchParticipant)> = room
                             .participants
                             .iter()
@@ -1056,14 +1082,18 @@ pub async fn run(addr: &str, matches: MatchRegistry) -> std::io::Result<()> {
                             .filter(|(_, p)| p.alive)
                             .map(|(idx, p)| ((idx + 1) as u8, p))
                             .collect();
-                        let tick_ms = room.battle_elapsed_ms() as i32;
+                        let match_time_secs = room.battle_elapsed_secs() as i32;
+                        let sync_seq = sess.next_state_sync_seq;
+                        sess.next_state_sync_seq = sess.next_state_sync_seq.wrapping_add(1).max(1);
                         if sess.logged_2001_phase != Some(room.phase) {
                             sess.logged_2001_phase = Some(room.phase);
                             if let Some(&(bid, b)) = alive_bots.first() {
                                 tracing::info!(
-                                    "[GameUDP] -> Streaming 5Hz 2001 batches to {} (phase={:?}, bots={}, sample bot #{} at ({:.1},{:.1},{:.1}) state={})",
+                                    "[GameUDP] -> Streaming 20Hz 2001 batches to {} (phase={:?}, tea={}, seq={}, bots={}, sample bot #{} at ({:.1},{:.1},{:.1}) state={})",
                                     peer,
                                     room.phase,
+                                    sess.tea_key.is_some(),
+                                    sync_seq,
                                     alive_bots.len(),
                                     bid,
                                     b.pos_x,
@@ -1074,8 +1104,8 @@ pub async fn run(addr: &str, matches: MatchRegistry) -> std::io::Result<()> {
                             }
                         }
                         for chunk in alive_bots.chunks(16) {
-                            let batch = serialize_player_state_batch(tick_ms, sim_tick, chunk);
-                            let pkt = build_unreliable_packet(CMD_UDP_PLAYER_STATE_SYNC, batch);
+                            let batch = serialize_player_state_batch(match_time_secs, sync_seq, chunk);
+                            let pkt = sess.make_unreliable_packet(CMD_UDP_PLAYER_STATE_SYNC, &batch);
                             let _ = udp_sock.send_to(&pkt, peer).await;
                         }
                     }
@@ -1150,6 +1180,7 @@ pub async fn run(addr: &str, matches: MatchRegistry) -> std::io::Result<()> {
                                     last_seq: 0,
                                     next_server_seq: 1,
                                     next_server_order: 0, // UDPReliableTracking.m_RequiredOrderID starts at 0!
+                                    next_state_sync_seq: 1,
                                     joined: false,
                                     scene_synced: false,
                                     logged_2001_phase: None,
@@ -1365,10 +1396,10 @@ pub async fn run(addr: &str, matches: MatchRegistry) -> std::io::Result<()> {
                                     // 4-5. Send BIND_PRI (118) + PRI HP 200/200 (1900) + GRI AlivePlayerCount (1901) + SYNC_SCENE_INFO (116 x50)
                                     send_pri_gri_sync(sess, &room, &udp_sock, peer, true).await;
 
-                                    // 6. Send initial server time sync (2000, in seconds) & safe zone (117)
-                                    let time_pkt = build_unreliable_packet(
+                                    // 6. Send initial server time sync (2000, initial tick = 0, TEA-encrypted) & safe zone (117)
+                                    let time_pkt = sess.make_unreliable_packet(
                                         CMD_UDP_SYNC_SERVER_TIME,
-                                        serialize_sync_server_time(room.battle_elapsed_secs()),
+                                        &serialize_sync_server_time(0),
                                     );
                                     let _ = udp_sock.send_to(&time_pkt, peer).await;
 
@@ -1727,6 +1758,7 @@ mod tests {
             last_seq: 0,
             next_server_seq: 1,
             next_server_order: 0,
+            next_state_sync_seq: 1,
             joined: false,
             scene_synced: false,
             logged_2001_phase: None,
@@ -1794,8 +1826,30 @@ mod tests {
         )
         .await;
 
-        // Step WaitingIsland simulation
+        // Step WaitingIsland simulation — bots must immediately move (non-zero velocity)
+        let b1_x0 = room.participants[1].pos_x;
+        let b1_z0 = room.participants[1].pos_z;
         room.step_simulation(0.2);
+        let moved = (room.participants[1].pos_x - b1_x0).hypot(room.participants[1].pos_z - b1_z0);
+        assert!(moved > 0.5, "bot #2 should move on first 0.2s tick, moved={}", moved);
+
+        // Verify RUDP_PLAYER_JOIN (101) sets GKBDLJFGGMI.CEDJCPLOLNE = 0 (not packed_pid)
+        let bot_join = serialize_player_join(
+            &room.participants[1],
+            pack_player_id(2, 2),
+            2,
+            (1500, -6750, 0),
+            crate::bots::PHYSX_WALKING,
+        );
+        // Compute exact byte offset of CEDJCPLOLNE right after inline OGJKHJAFNHB:
+        // 8+8+4 + (4+nick) + 12+6+2+1+1+1+2+1+4+4+1+2+1+4+1+1+4+2+2+4+4+1+(4+0)+8+4+2+1 = 99 + nick.len()
+        let ced_off = 99 + room.participants[1].nickname.len();
+        assert_eq!(
+            u32::from_le_bytes(bot_join[ced_off..ced_off + 4].try_into().unwrap()),
+            0,
+            "GKBDLJFGGMI.CEDJCPLOLNE must be 0u32 so KPDKKHAINBH & last_sync_seq start at 0"
+        );
+
         let bots_slice: Vec<(u8, &MatchParticipant)> = room
             .participants
             .iter()
@@ -1807,6 +1861,60 @@ mod tests {
         let batch = serialize_player_state_batch(1000, 1, &bots_slice);
         // 4B tick + 2B count + 16*39B entries + 1B bool + 4B seq = 635B
         assert_eq!(batch.len(), 4 + 2 + 16 * 39 + 1 + 4);
+        // Verify first bot entry: u8 slot=2, upright CCDDHEBKMGD (y==0, horiz len~100), non-zero NIMNMPMEICG, IABJNDBNDBK==0
+        assert_eq!(batch[6], 2);
+        let fwd_x = i16::from_le_bytes([batch[6 + 13], batch[6 + 14]]);
+        let fwd_y = i16::from_le_bytes([batch[6 + 15], batch[6 + 16]]);
+        let fwd_z = i16::from_le_bytes([batch[6 + 17], batch[6 + 18]]);
+        assert_eq!(fwd_y, 0, "CCDDHEBKMGD forward.y must be 0 so LookRotation keeps bot upright");
+        let fwd_len_sq = (fwd_x as i32) * (fwd_x as i32) + (fwd_z as i32) * (fwd_z as i32);
+        assert!(
+            (9500..=10500).contains(&fwd_len_sq),
+            "CCDDHEBKMGD forward vector should be unit*100, got ({},{},{})",
+            fwd_x,
+            fwd_y,
+            fwd_z
+        );
+        let move_x = i16::from_le_bytes([batch[6 + 19], batch[6 + 20]]);
+        let move_z = i16::from_le_bytes([batch[6 + 21], batch[6 + 22]]);
+        assert!(
+            move_x != 0 || move_z != 0,
+            "NIMNMPMEICG movement vector must be non-zero for running leg animation"
+        );
+        assert_eq!(u16::from_le_bytes([batch[6 + 37], batch[6 + 38]]), 0);
+        // Verify WaitingIsland floor height matches live measured -70.6
+        assert!((room.participants[1].pos_y - (-70.6)).abs() < 0.01);
+
+        // Verify TEA-encrypted unreliable 8-byte header roundtrip for 2000 & 2001
+        let key = hex_to_key16(&room.secret).expect("valid hex key");
+        let sess = PeerSession {
+            match_id: room.match_id,
+            session_key: room.secret.clone(),
+            tea_key: Some(key),
+            last_seq: 0,
+            next_server_seq: 1,
+            next_server_order: 0,
+            next_state_sync_seq: 1,
+            joined: true,
+            scene_synced: true,
+            logged_2001_phase: None,
+        };
+        let sync_wire = sess.make_unreliable_packet(CMD_UDP_PLAYER_STATE_SYNC, &batch);
+        let sync_pkt = UdpMsgPacket::parse(&sync_wire).expect("parse 2001 wire");
+        assert_eq!(sync_pkt.send_option, SEND_OPT_NONE);
+        assert_eq!(sync_pkt.cmd, CMD_UDP_PLAYER_STATE_SYNC);
+        assert_eq!(sync_pkt.flags, UDP_FLAG_ENCRYPTION);
+        let sync_plain = qq_tea_decrypt(&sync_pkt.data, &key).expect("decrypt 2001");
+        assert_eq!(sync_plain, batch);
+
+        let time_payload = serialize_sync_server_time(12);
+        let time_wire = sess.make_unreliable_packet(CMD_UDP_SYNC_SERVER_TIME, &time_payload);
+        let time_pkt = UdpMsgPacket::parse(&time_wire).expect("parse 2000 wire");
+        assert_eq!(time_pkt.send_option, SEND_OPT_NONE);
+        assert_eq!(time_pkt.cmd, CMD_UDP_SYNC_SERVER_TIME);
+        assert_eq!(time_pkt.flags, UDP_FLAG_ENCRYPTION);
+        let time_plain = qq_tea_decrypt(&time_pkt.data, &key).expect("decrypt 2000");
+        assert_eq!(time_plain, time_payload);
 
         // Combat: eliminate bot #2 (200 HP)
         assert!(room.apply_damage(2, 1, 100).is_none());
